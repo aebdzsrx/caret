@@ -1,0 +1,5 @@
+* -text
+*.sh text eol=lf
+*.bat -text
+*.md diff
+*.go diff

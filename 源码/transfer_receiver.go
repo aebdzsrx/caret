@@ -1,0 +1,1359 @@
+// Isolated root chunked receiver with whole-file SHA-256 commit.
+package main
+
+import (
+	"bytes"
+	"compress/flate"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	maxTransferChunks     = 4_000_000        // 支持最高约 4 TiB 文件（1 MiB 分块），位图上限仅 500 KiB
+	transferChunkLease    = 90 * time.Second // 分块接收阶段空闲租约
+	transferTargetMissing = "-"
+)
+
+var ErrRemoteFileConflict = errors.New("远端文件与拉取时的版本冲突")
+
+// ProjectTransferError 将项目回传的 RPC 冲突映射为本机可识别的错误。
+func ProjectTransferError(err error) error {
+	var remoteErr *rpcRemoteError
+	if errors.As(err, &remoteErr) && remoteErr.message == ErrRemoteFileConflict.Error() {
+		return ErrRemoteFileConflict
+	}
+	return err
+}
+
+func validTransferSHA(value string) bool {
+	var digest [sha256.Size]byte
+	if len(value) != hex.EncodedLen(len(digest)) {
+		return false
+	}
+	_, err := hex.Decode(digest[:], []byte(value))
+	return err == nil
+}
+
+// TransferInitReq 初始化或恢复一次大文件传输任务。
+type TransferInitReq struct {
+	TransferID  [16]byte `json:"tid"`
+	FileName    string   `json:"file_name"`
+	DestRelPath string   `json:"dest_path,omitempty"`
+	FileSize    int64    `json:"file_size"`
+	BlockSize   int      `json:"block_size"`
+	TotalChunks uint32   `json:"total_chunks"`
+	FileMode    uint32   `json:"file_mode,omitempty"`
+	Fingerprint string   `json:"fingerprint"`
+	CommitSHA   string   `json:"commit_sha256,omitempty"`
+	TargetSHA   string   `json:"target_sha256,omitempty"`
+}
+
+// TransferInitReply 返回接收端持久化的实际块大小与已完成块位图（Bitmap）。
+type TransferInitReply struct {
+	TransferID  [16]byte             `json:"tid"`
+	BlockSize   int                  `json:"block_size"`
+	TotalChunks uint32               `json:"total_chunks"`
+	DoneBitmap  []byte               `json:"done_bitmap"`
+	DoneChunks  uint32               `json:"done_chunks"`
+	TargetPath  string               `json:"target_path"`
+	Committed   *TransferCommitReply `json:"committed,omitempty"`
+}
+
+type TransferCommitReq struct {
+	TransferID  [16]byte `json:"tid"`
+	TotalSHA256 string   `json:"total_sha256"`
+}
+
+type TransferCommitReply struct {
+	SavedPath   string `json:"saved_path"`
+	BackupPath  string `json:"backup_path,omitempty"`
+	VerifiedSHA string `json:"verified_sha256"`
+	Size        int64  `json:"size"`
+}
+
+type TransferAbortReq struct {
+	TransferID [16]byte `json:"tid"`
+}
+
+type TransferHeartbeatReq struct {
+	TransferID [16]byte `json:"tid"`
+}
+
+type ProjectDeleteReq struct {
+	Path           string `json:"path"`
+	ExpectedSHA256 string `json:"expected_sha256"`
+}
+
+type persistedTransferMeta struct {
+	TransferID  string `json:"tid"`
+	FileName    string `json:"file_name"`
+	FileSize    int64  `json:"file_size"`
+	BlockSize   int    `json:"block_size"`
+	TotalChunks uint32 `json:"total_chunks"`
+	Fingerprint string `json:"fingerprint"`
+	Bitmap      []byte `json:"bitmap"`
+}
+
+type activeReceiveJob struct {
+	mu             sync.Mutex
+	writeCond      *sync.Cond
+	tid            [16]byte
+	ownerSess      *MuxSession
+	root           *os.Root
+	ownRoot        bool
+	destVirtPath   string
+	relFinal       string
+	relPart        string
+	relMeta        string
+	externalPart   string
+	finalDisplay   string
+	partFile       *os.File
+	fileSize       int64
+	blockSize      int
+	totalChunks    uint32
+	fileMode       os.FileMode
+	fingerprint    string
+	targetSHA      string
+	bitmap         []byte
+	doneChunks     uint32
+	chunksSinceS   int
+	lastSave       time.Time
+	lastActive     time.Time
+	lastEventLog   time.Time
+	lastEventStep  int
+	inFlightWrites int
+	committing     bool
+	aborted        bool
+	abortCh        chan struct{}
+	abortOnce      sync.Once
+	committed      *TransferCommitReply
+}
+
+func (j *activeReceiveJob) signalAbort() {
+	j.abortOnce.Do(func() {
+		close(j.abortCh)
+	})
+}
+
+func (j *activeReceiveJob) closeRootIfOwned() {
+	if j.ownRoot && j.root != nil {
+		_ = j.root.Close()
+		j.root = nil
+		j.ownRoot = false
+	}
+}
+
+// isReclaimableLocked 在持有 j.mu 的前提下判定旧任务是否已释放目标路径所有权：
+// 1. 收到显式 transfer.abort；
+// 2. 原所属会话已关闭或已被新连接接管；
+// 3. 超出当前所处阶段的动态租约（分块期 90s；分块满等待发送端全文件哈希期按 downloadHashTimeout 动态保护）。
+func (j *activeReceiveJob) isReclaimableLocked(now time.Time) bool {
+	if j.aborted {
+		return true
+	}
+	if j.committing {
+		return false
+	}
+	if j.ownerSess != nil && isSessionClosed(j.ownerSess) {
+		return true
+	}
+	budget := transferChunkLease
+	if j.doneChunks >= j.totalChunks {
+		budget = downloadHashTimeout(j.fileSize)
+	}
+	return now.Sub(j.lastActive) > budget
+}
+
+type completedReceiveJob struct {
+	tid       [16]byte
+	reply     TransferCommitReply
+	info      os.FileInfo
+	targetSHA string
+}
+
+// TransferReceiver 管理接收端所有正在进行或待断点恢复的大文件落盘任务，全流程运行在 *os.Root 内核沙箱内，并内置断线与空闲句柄自回收。
+type TransferReceiver struct {
+	mu        sync.Mutex
+	box       *FSBox
+	audit     *AuditLogger
+	jobs      map[[16]byte]*activeReceiveJob
+	watched   map[*MuxSession]bool
+	backedUp  map[string]bool
+	recent    []completedReceiveJob
+	closed    bool
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	onEvent   func(string)
+}
+
+func NewTransferReceiver(box *FSBox, audit *AuditLogger, onEvent func(string)) *TransferReceiver {
+	r := &TransferReceiver{
+		box:      box,
+		audit:    audit,
+		jobs:     make(map[[16]byte]*activeReceiveJob),
+		watched:  make(map[*MuxSession]bool),
+		backedUp: make(map[string]bool),
+		closeCh:  make(chan struct{}),
+		onEvent:  onEvent,
+	}
+	go r.reapLoop()
+	return r
+}
+
+func (r *TransferReceiver) reapLoop() {
+	tk := time.NewTicker(15 * time.Second)
+	defer tk.Stop()
+	for {
+		select {
+		case <-r.closeCh:
+			return
+		case now := <-tk.C:
+			r.reapIdleJobs(now)
+		}
+	}
+}
+
+func (r *TransferReceiver) watchSessionLocked(sess *MuxSession) {
+	if sess == nil || r.closed || r.watched[sess] {
+		return
+	}
+	r.watched[sess] = true
+	go func() {
+		select {
+		case <-r.closeCh:
+			return
+		case <-sess.Done():
+			r.onSessionClosed(sess)
+		}
+	}()
+}
+
+// onSessionClosed 在会话断开时立即持久化位图并释放普通上传的 *os.File / *os.Root 句柄，
+// 防止 Windows 下悬空句柄锁死目录移动/删除，同时磁盘 .part + .meta.json 保持完整可随时续传。
+func (r *TransferReceiver) onSessionClosed(sess *MuxSession) {
+	var candidates []*activeReceiveJob
+	r.mu.Lock()
+	delete(r.watched, sess)
+	for _, job := range r.jobs {
+		if job.ownerSess == sess {
+			candidates = append(candidates, job)
+		}
+	}
+	r.mu.Unlock()
+
+	for _, job := range candidates {
+		r.parkOrReleaseJob(job, sess)
+	}
+}
+
+func (r *TransferReceiver) parkOrReleaseJob(job *activeReceiveJob, closedSess *MuxSession) {
+	job.mu.Lock()
+	if (closedSess != nil && job.ownerSess != closedSess) || job.committing || job.committed != nil {
+		job.mu.Unlock()
+		return
+	}
+	// 无磁盘元数据位图的暂存模式（完整回滚暂存 / 项目冲突守卫）保留短暂重连窗口，交由 15s reapLoop 回收。
+	if job.relMeta == "" {
+		job.mu.Unlock()
+		return
+	}
+	for job.inFlightWrites > 0 {
+		job.writeCond.Wait()
+	}
+	if (closedSess != nil && job.ownerSess != closedSess) || job.committing || job.committed != nil {
+		job.mu.Unlock()
+		return
+	}
+	if job.partFile != nil {
+		if !job.aborted {
+			_ = job.saveMetaLocked()
+		}
+		_ = job.partFile.Close()
+		job.partFile = nil
+	}
+	job.closeRootIfOwned()
+	job.mu.Unlock()
+
+	r.mu.Lock()
+	if r.jobs != nil && r.jobs[job.tid] == job {
+		delete(r.jobs, job.tid)
+	}
+	r.mu.Unlock()
+}
+
+func (r *TransferReceiver) reapIdleJobs(now time.Time) {
+	var candidates []*activeReceiveJob
+	r.mu.Lock()
+	for _, job := range r.jobs {
+		candidates = append(candidates, job)
+	}
+	r.mu.Unlock()
+
+	for _, job := range candidates {
+		job.mu.Lock()
+		if !job.isReclaimableLocked(now) {
+			job.mu.Unlock()
+			continue
+		}
+		// 若仅因断线且处于无磁盘位图的内存暂存任务，给 15s 重连宽限期避免瞬间闪断丢失内存位图。
+		if !job.aborted && job.relMeta == "" && now.Sub(job.lastActive) < 15*time.Second {
+			job.mu.Unlock()
+			continue
+		}
+		for job.inFlightWrites > 0 || job.committing {
+			job.writeCond.Wait()
+		}
+		if !job.isReclaimableLocked(time.Now()) {
+			job.mu.Unlock()
+			continue
+		}
+		if job.partFile != nil {
+			if !job.aborted {
+				_ = job.saveMetaLocked()
+			}
+			_ = job.partFile.Close()
+			job.partFile = nil
+		}
+		job.removeGuardedPart()
+		job.closeRootIfOwned()
+		job.mu.Unlock()
+
+		r.mu.Lock()
+		if r.jobs != nil && r.jobs[job.tid] == job {
+			delete(r.jobs, job.tid)
+		}
+		r.mu.Unlock()
+	}
+}
+
+// AbortAll 在五步撤销第 3 步立即关闭 closeCh 并唤醒所有在途整文件哈希与回滚备份扫描。
+func (r *TransferReceiver) AbortAll() {
+	if r == nil {
+		return
+	}
+	r.closeOnce.Do(func() { close(r.closeCh) })
+	if r.box != nil {
+		r.box.Abort()
+	}
+	r.mu.Lock()
+	r.closed = true
+	for _, job := range r.jobs {
+		job.signalAbort()
+	}
+	r.mu.Unlock()
+}
+
+func (r *TransferReceiver) CloseAll() {
+	if r == nil {
+		return
+	}
+	r.closeOnce.Do(func() { close(r.closeCh) })
+	if r.box != nil {
+		r.box.Abort()
+	}
+	r.mu.Lock()
+	jobs := r.jobs
+	r.closed = true
+	r.jobs = nil
+	r.watched = nil
+	r.recent = nil
+	r.mu.Unlock()
+
+	for _, job := range jobs {
+		job.signalAbort()
+		job.mu.Lock()
+		for job.inFlightWrites > 0 || job.committing {
+			job.writeCond.Wait()
+		}
+		if job.partFile != nil {
+			if !job.aborted {
+				_ = job.saveMetaLocked()
+			}
+			_ = job.partFile.Close()
+			job.partFile = nil
+		}
+		job.removeGuardedPart()
+		job.closeRootIfOwned()
+		job.mu.Unlock()
+	}
+}
+
+func expectedChunkTotal(fileSize int64, blockSize int) (uint32, error) {
+	if fileSize < 0 || blockSize < 16*1024 || blockSize > MaxFrameChunkCap() {
+		return 0, errors.New("传输块参数超出有效范围")
+	}
+	if fileSize == 0 {
+		return 0, nil
+	}
+	chunks := (fileSize + int64(blockSize) - 1) / int64(blockSize)
+	if chunks > maxTransferChunks {
+		return 0, errors.New("文件分块总数超出安全限制")
+	}
+	return uint32(chunks), nil
+}
+
+func (r *TransferReceiver) HandleInitWithSession(sess *MuxSession, req TransferInitReq) (TransferInitReply, error) {
+	if req.TargetSHA != "" && req.TargetSHA != transferTargetMissing && !validTransferSHA(req.TargetSHA) {
+		return TransferInitReply{}, errors.New("远端基线 SHA-256 无效")
+	}
+	wantChunks, err := expectedChunkTotal(req.FileSize, req.BlockSize)
+	if err != nil {
+		return TransferInitReply{}, err
+	}
+	if req.TotalChunks != wantChunks {
+		return TransferInitReply{}, errors.New("传输分块总数与文件大小不一致")
+	}
+
+	cleanedName := req.FileName
+	if req.TargetSHA == "" {
+		cleanedName = CleanUserPath(cleanedName)
+	}
+	safeBase := filepath.Base(strings.ReplaceAll(cleanedName, "\\", "/"))
+	if safeBase == "" || safeBase == "." || safeBase == ".." || strings.ContainsAny(safeBase, "/\\:\x00") {
+		return TransferInitReply{}, errors.New("目标文件名无效")
+	}
+
+	root, ownRoot, nativeFinal, finalDisplay, err := r.box.prepareReceiveTarget(req.DestRelPath, safeBase, req.TargetSHA)
+	if err != nil {
+		return TransferInitReply{}, err
+	}
+	cleanupRoot := func() {
+		if ownRoot && root != nil {
+			_ = root.Close()
+		}
+	}
+
+	destVirtPath := filepath.ToSlash(nativeFinal)
+	if r.box != nil && r.box.IsFullAccess() {
+		destVirtPath = filepath.ToSlash(finalDisplay)
+	}
+
+	for {
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			cleanupRoot()
+			return TransferInitReply{}, errors.New("文件接收器已关闭")
+		}
+		existing := r.jobs[req.TransferID]
+		if existing == nil {
+			var pathConflict *activeReceiveJob
+			for _, job := range r.jobs {
+				if sameTransferPath(finalDisplay, job.finalDisplay) {
+					pathConflict = job
+					break
+				}
+			}
+			if pathConflict == nil {
+				reply, startErr := r.startJobLocked(sess, req, root, ownRoot, destVirtPath, nativeFinal, finalDisplay)
+				if startErr == nil && reply.Committed == nil {
+					r.watchSessionLocked(sess)
+				}
+				r.mu.Unlock()
+				if startErr != nil {
+					cleanupRoot()
+					return TransferInitReply{}, startErr
+				}
+				if reply.Committed != nil {
+					cleanupRoot()
+				} else {
+					r.reportInit(req, reply, safeBase)
+				}
+				return reply, nil
+			}
+			r.mu.Unlock()
+
+			// 存在另一个不同指纹/TransferID 的同名目标任务：若其已取消、原会话已断或租约过期，排空在途写后安全清理覆盖。
+			if !r.tryReclaimConflictJob(pathConflict, true) {
+				cleanupRoot()
+				return TransferInitReply{}, errors.New("已有传输任务正在写入此目标文件")
+			}
+			continue
+		}
+		r.watchSessionLocked(sess)
+		r.mu.Unlock()
+
+		sameSpec := sameTransferPath(finalDisplay, existing.finalDisplay) &&
+			req.FileSize == existing.fileSize &&
+			req.Fingerprint == existing.fingerprint &&
+			strings.EqualFold(req.TargetSHA, existing.targetSHA)
+
+		if !sameSpec {
+			if !r.tryReclaimConflictJob(existing, true) {
+				cleanupRoot()
+				return TransferInitReply{}, errors.New("已有同一传输编号的任务正在处理其他文件或目标路径")
+			}
+			continue
+		}
+
+		existing.mu.Lock()
+		if existing.committed != nil {
+			committed := *existing.committed
+			reply := TransferInitReply{
+				TransferID:  req.TransferID,
+				BlockSize:   existing.blockSize,
+				TotalChunks: existing.totalChunks,
+				TargetPath:  existing.finalDisplay,
+				Committed:   &committed,
+			}
+			existing.mu.Unlock()
+			cleanupRoot()
+			return reply, nil
+		}
+		if existing.aborted || existing.partFile == nil {
+			existing.mu.Unlock()
+			_ = r.tryReclaimConflictJob(existing, false)
+			continue
+		}
+		if sess != nil {
+			existing.ownerSess = sess
+		}
+		existing.lastActive = time.Now()
+		reply := TransferInitReply{
+			TransferID:  req.TransferID,
+			BlockSize:   existing.blockSize,
+			TotalChunks: existing.totalChunks,
+			DoneBitmap:  append([]byte(nil), existing.bitmap...),
+			DoneChunks:  existing.doneChunks,
+			TargetPath:  existing.finalDisplay,
+		}
+		existing.mu.Unlock()
+		cleanupRoot()
+		return reply, nil
+	}
+}
+
+// tryReclaimConflictJob 在不持有 r.mu 的前提下检查并排空已释放所有权的旧任务，保持锁序 r.mu / job.mu 严格解耦。
+func (r *TransferReceiver) tryReclaimConflictJob(job *activeReceiveJob, removeMismatchFiles bool) bool {
+	job.mu.Lock()
+	if !job.isReclaimableLocked(time.Now()) {
+		job.mu.Unlock()
+		return false
+	}
+	job.aborted = true
+	job.signalAbort()
+	for job.inFlightWrites > 0 || job.committing {
+		job.writeCond.Wait()
+	}
+	if job.partFile != nil {
+		_ = job.partFile.Close()
+		job.partFile = nil
+	}
+	if removeMismatchFiles && job.root != nil {
+		if job.relPart != "" {
+			_ = job.root.Remove(job.relPart)
+		}
+		if job.relMeta != "" {
+			_ = job.root.Remove(job.relMeta)
+		}
+	}
+	job.removeGuardedPart()
+	job.closeRootIfOwned()
+	job.mu.Unlock()
+
+	r.mu.Lock()
+	if r.jobs != nil && r.jobs[job.tid] == job {
+		delete(r.jobs, job.tid)
+	}
+	r.mu.Unlock()
+	return true
+}
+
+func (r *TransferReceiver) HandleAbort(sess *MuxSession, req TransferAbortReq) error {
+	r.mu.Lock()
+	job := r.jobs[req.TransferID]
+	r.mu.Unlock()
+	if job == nil {
+		return nil
+	}
+
+	job.mu.Lock()
+	if sess != nil && job.ownerSess != nil && job.ownerSess != sess && !isSessionClosed(job.ownerSess) {
+		job.mu.Unlock()
+		return errors.New("无权中止其他活跃会话的传输任务")
+	}
+	job.aborted = true
+	job.signalAbort()
+	for job.inFlightWrites > 0 || job.committing {
+		job.writeCond.Wait()
+	}
+	if job.partFile != nil {
+		_ = job.saveMetaLocked()
+		_ = job.partFile.Close()
+		job.partFile = nil
+	}
+	job.removeGuardedPart()
+	target := job.finalDisplay
+	job.closeRootIfOwned()
+	job.mu.Unlock()
+
+	r.mu.Lock()
+	if r.jobs != nil && r.jobs[req.TransferID] == job {
+		delete(r.jobs, req.TransferID)
+	}
+	r.mu.Unlock()
+
+	if r.audit != nil {
+		r.audit.Record("B", "transfer_abort", target, "发送端已取消当前上传并释放文件锁", true, nil)
+	}
+	return nil
+}
+
+func (r *TransferReceiver) HandleHeartbeat(sess *MuxSession, req TransferHeartbeatReq) error {
+	r.mu.Lock()
+	job := r.jobs[req.TransferID]
+	r.mu.Unlock()
+	if job == nil {
+		return nil
+	}
+	job.mu.Lock()
+	if !job.aborted && (sess == nil || job.ownerSess == nil || job.ownerSess == sess) {
+		job.lastActive = time.Now()
+	}
+	job.mu.Unlock()
+	return nil
+}
+
+func sameTransferPath(a, b string) bool {
+	return a == b || (runtime.GOOS == "windows" && strings.EqualFold(a, b))
+}
+
+func normTransferBackupKey(p string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(p)
+	}
+	return p
+}
+
+func (r *TransferReceiver) startJobLocked(
+	sess *MuxSession,
+	req TransferInitReq,
+	root *os.Root,
+	ownRoot bool,
+	destVirtPath string,
+	nativeFinal string,
+	finalDisplay string,
+) (TransferInitReply, error) {
+	for _, job := range r.jobs {
+		if sameTransferPath(finalDisplay, job.finalDisplay) {
+			return TransferInitReply{}, errors.New("已有传输任务正在写入此目标文件")
+		}
+	}
+	if req.CommitSHA != "" {
+		for _, recent := range r.recent {
+			if recent.tid == req.TransferID && sameTransferPath(recent.reply.SavedPath, finalDisplay) &&
+				strings.EqualFold(recent.targetSHA, req.TargetSHA) &&
+				recent.reply.Size == req.FileSize && stringsEqualFoldHex(recent.reply.VerifiedSHA, req.CommitSHA) {
+				if current, err := root.Stat(nativeFinal); err == nil && current.Size() == recent.info.Size() &&
+					current.ModTime().Equal(recent.info.ModTime()) && os.SameFile(recent.info, current) {
+					return TransferInitReply{TransferID: req.TransferID, TargetPath: finalDisplay, Committed: &recent.reply}, nil
+				}
+			}
+		}
+	}
+
+	relPart := nativeFinal + ".assist.part"
+	relMeta := nativeFinal + ".assist.meta.json"
+	strict := r.box != nil && r.box.rollback != nil
+	if strict {
+		relPart = ""
+		relMeta = ""
+	} else if req.TargetSHA != "" {
+		relPart = filepath.Join(filepath.Dir(nativeFinal), ".assist-project-"+rand.Text())
+		relMeta = ""
+	}
+
+	bitmapBytes := int((req.TotalChunks + 7) / 8)
+	bitmap := make([]byte, bitmapBytes)
+	blockSize := req.BlockSize
+	totalChunks := req.TotalChunks
+	matchedHistory := false
+
+	// 通过 *os.Root 安全读取可能存在的历史断点元数据；若为失配新文件则清空旧临时分块避免脏尾残留
+	if relMeta != "" {
+		rawMeta, _ := root.ReadFile(relMeta)
+		var pm persistedTransferMeta
+		if json.Unmarshal(rawMeta, &pm) == nil &&
+			pm.Fingerprint == req.Fingerprint &&
+			pm.FileSize == req.FileSize {
+			if pmChunks, cErr := expectedChunkTotal(pm.FileSize, pm.BlockSize); cErr == nil &&
+				pm.TotalChunks == pmChunks &&
+				len(pm.Bitmap) == int((pm.TotalChunks+7)/8) {
+				if st, pErr := root.Stat(relPart); pErr == nil && st.Mode().IsRegular() {
+					blockSize = pm.BlockSize
+					totalChunks = pm.TotalChunks
+					bitmap = pm.Bitmap
+					matchedHistory = true
+				}
+			}
+		}
+	}
+
+	var pf *os.File
+	var err error
+	var externalPart string
+	if strict {
+		pf, err = os.CreateTemp(r.box.rollback.stagingDir(), "upload-*")
+		if err == nil {
+			externalPart = pf.Name()
+		}
+	} else {
+		if fi, lErr := root.Lstat(relPart); lErr == nil && !fi.Mode().IsRegular() {
+			return TransferInitReply{}, errors.New("临时分块文件路径存在异常非普通文件")
+		}
+		openFlags := os.O_CREATE | os.O_RDWR
+		if req.TargetSHA != "" {
+			openFlags |= os.O_EXCL
+		} else if !matchedHistory {
+			openFlags |= os.O_TRUNC
+		}
+		pf, err = root.OpenFile(relPart, openFlags, 0600)
+	}
+	if err != nil {
+		return TransferInitReply{}, fmt.Errorf("无法打开临时接收文件：%w", err)
+	}
+	if req.FileSize == 0 {
+		_ = pf.Truncate(0)
+	}
+
+	doneCount := countBitmapOnes(bitmap, totalChunks)
+	perm := os.FileMode(0644)
+	if req.FileMode != 0 {
+		perm = os.FileMode(req.FileMode) & 0777
+	}
+
+	now := time.Now()
+	initStep := 0
+	if totalChunks > 0 {
+		initStep = int((uint64(doneCount) * 5) / uint64(totalChunks))
+	}
+	job := &activeReceiveJob{
+		tid:           req.TransferID,
+		ownerSess:     sess,
+		root:          root,
+		ownRoot:       ownRoot,
+		destVirtPath:  destVirtPath,
+		relFinal:      nativeFinal,
+		relPart:       relPart,
+		relMeta:       relMeta,
+		externalPart:  externalPart,
+		finalDisplay:  finalDisplay,
+		partFile:      pf,
+		fileSize:      req.FileSize,
+		blockSize:     blockSize,
+		totalChunks:   totalChunks,
+		fileMode:      perm,
+		fingerprint:   req.Fingerprint,
+		targetSHA:     req.TargetSHA,
+		bitmap:        bitmap,
+		doneChunks:    doneCount,
+		lastSave:      now,
+		lastActive:    now,
+		lastEventLog:  now,
+		lastEventStep: initStep,
+		abortCh:       make(chan struct{}),
+	}
+	job.writeCond = sync.NewCond(&job.mu)
+	_ = job.saveMetaLocked()
+	r.jobs[req.TransferID] = job
+
+	return TransferInitReply{
+		TransferID:  req.TransferID,
+		BlockSize:   blockSize,
+		TotalChunks: totalChunks,
+		DoneBitmap:  append([]byte(nil), bitmap...),
+		DoneChunks:  doneCount,
+		TargetPath:  finalDisplay,
+	}, nil
+}
+
+func (r *TransferReceiver) reportInit(req TransferInitReq, reply TransferInitReply, safeBase string) {
+	if r.onEvent != nil {
+		if reply.DoneChunks > 0 {
+			r.onEvent(fmt.Sprintf("断点续传接入：%s（已恢复 %d/%d 块）", safeBase, reply.DoneChunks, reply.TotalChunks))
+		} else {
+			r.onEvent(fmt.Sprintf("开始接收文件：%s（总计 %s）", safeBase, FormatBytes(req.FileSize)))
+		}
+	}
+	if r.audit != nil {
+		r.audit.Record("B", "transfer_init", reply.TargetPath, fmt.Sprintf("size=%d resumed_chunks=%d/%d", req.FileSize, reply.DoneChunks, reply.TotalChunks), true, nil)
+	}
+}
+
+func (r *TransferReceiver) HandleChunk(cf ChunkFrame) ChunkAck {
+	r.mu.Lock()
+	job := r.jobs[cf.TransferID]
+	r.mu.Unlock()
+	if job == nil {
+		return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "未找到对应的传输任务，请重新初始化"}
+	}
+
+	if cf.Index >= job.totalChunks {
+		return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "分块序号越界"}
+	}
+	wantOff := int64(cf.Index) * int64(job.blockSize)
+	wantLen := chunkLenAt(job.fileSize, job.blockSize, cf.Index)
+	if cf.Offset != wantOff || int64(cf.RawLen) != wantLen {
+		return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "分块偏移或长度与传输任务元数据不一致"}
+	}
+
+	var raw []byte
+	if cf.Compressed {
+		fr := flate.NewReader(bytes.NewReader(cf.Data))
+		dec, err := io.ReadAll(io.LimitReader(fr, wantLen+1))
+		_ = fr.Close()
+		if err != nil || int64(len(dec)) != wantLen {
+			return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "分块解压校验失败"}
+		}
+		raw = dec
+	} else {
+		if int64(len(cf.Data)) != wantLen {
+			return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "未压缩分块载荷长度不符"}
+		}
+		raw = cf.Data
+	}
+
+	sum := sha256.Sum256(raw)
+	if sum != cf.SHA256 {
+		return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "分块 SHA-256 哈希不匹配"}
+	}
+
+	job.mu.Lock()
+	if job.aborted || job.partFile == nil {
+		job.mu.Unlock()
+		return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "临时文件已关闭或任务已取消"}
+	}
+	job.lastActive = time.Now()
+	if hasBit(job.bitmap, cf.Index) {
+		job.mu.Unlock()
+		return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: true}
+	}
+	job.inFlightWrites++
+	pf := job.partFile
+	job.mu.Unlock()
+
+	// 在 job.mu 之外执行分块 WriteAt，通过 inFlightWrites 保证回收/关闭严格等待在途写归零
+	_, writeErr := pf.WriteAt(raw, wantOff)
+
+	var milestoneMsg string
+	job.mu.Lock()
+	job.inFlightWrites--
+	job.writeCond.Broadcast()
+	if writeErr != nil {
+		job.mu.Unlock()
+		return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "磁盘写入失败: " + writeErr.Error()}
+	}
+	if job.aborted || job.partFile == nil {
+		job.mu.Unlock()
+		return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "传输任务已取消"}
+	}
+	if !hasBit(job.bitmap, cf.Index) {
+		setBit(job.bitmap, cf.Index)
+		job.doneChunks++
+		job.chunksSinceS++
+	}
+	now := time.Now()
+	job.lastActive = now
+
+	if r.onEvent != nil && job.fileSize >= 8<<20 && job.totalChunks > 0 && job.doneChunks < job.totalChunks {
+		step := int((uint64(job.doneChunks) * 5) / uint64(job.totalChunks))
+		if step > job.lastEventStep && now.Sub(job.lastEventLog) >= 3*time.Second {
+			job.lastEventStep = step
+			job.lastEventLog = now
+			pct := float64(job.doneChunks) * 100.0 / float64(job.totalChunks)
+			milestoneMsg = fmt.Sprintf("接收进度：%s  %.0f%%（%d/%d 块）", filepath.Base(job.relFinal), pct, job.doneChunks, job.totalChunks)
+		}
+	}
+
+	if job.chunksSinceS >= 16 || now.Sub(job.lastSave) >= 1500*time.Millisecond || job.doneChunks == job.totalChunks {
+		if job.partFile != nil {
+			if syncErr := job.partFile.Sync(); syncErr != nil {
+				clearBit(job.bitmap, cf.Index)
+				job.doneChunks--
+				job.mu.Unlock()
+				return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "磁盘同步失败，请重试该分块：" + syncErr.Error()}
+			}
+		}
+		_ = job.saveMetaLocked()
+		job.chunksSinceS = 0
+		job.lastSave = now
+	}
+	job.mu.Unlock()
+
+	if milestoneMsg != "" && r.onEvent != nil {
+		r.onEvent(milestoneMsg)
+	}
+	return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: true}
+}
+
+func (r *TransferReceiver) HandleCommitWithContext(ctx context.Context, sess *MuxSession, req TransferCommitReq) (TransferCommitReply, error) {
+	r.mu.Lock()
+	job := r.jobs[req.TransferID]
+	bakKey := ""
+	preserveExistingBak := false
+	if job != nil {
+		bakKey = normTransferBackupKey(job.finalDisplay)
+		preserveExistingBak = r.backedUp[bakKey]
+	}
+	r.mu.Unlock()
+	if job == nil {
+		return TransferCommitReply{}, errors.New("传输会话不存在")
+	}
+
+	job.mu.Lock()
+	if job.committed != nil {
+		reply := *job.committed
+		job.mu.Unlock()
+		if !stringsEqualFoldHex(reply.VerifiedSHA, req.TotalSHA256) {
+			return TransferCommitReply{}, errors.New("已提交文件的 SHA-256 与本次请求不一致")
+		}
+		return reply, nil
+	}
+	if job.committing {
+		job.mu.Unlock()
+		return TransferCommitReply{}, errors.New("文件正在进行后台整文件校验，请稍后重试")
+	}
+	if job.aborted || job.partFile == nil || job.root == nil {
+		job.mu.Unlock()
+		return TransferCommitReply{}, errors.New("临时接收文件已关闭，请重新发起传输")
+	}
+	for job.inFlightWrites > 0 {
+		job.writeCond.Wait()
+	}
+	if job.aborted || job.partFile == nil || job.root == nil {
+		job.mu.Unlock()
+		return TransferCommitReply{}, errors.New("临时接收文件已关闭，请重新发起传输")
+	}
+	if job.doneChunks < job.totalChunks {
+		missing := job.totalChunks - job.doneChunks
+		job.mu.Unlock()
+		return TransferCommitReply{}, fmt.Errorf("仍有 %d 个分块未确认落盘", missing)
+	}
+
+	job.committing = true
+	job.lastActive = time.Now()
+	partFile := job.partFile
+	fileSize := job.fileSize
+	abortCh := job.abortCh
+	job.mu.Unlock()
+
+	var sessDone <-chan struct{}
+	if sess != nil {
+		sessDone = sess.Done()
+	}
+	actualHex, verifyErr := hashPartFileInterruptible(ctx, sessDone, abortCh, r.closeCh, partFile, fileSize)
+
+	job.mu.Lock()
+	job.committing = false
+	job.writeCond.Broadcast()
+	if job.aborted || job.partFile != partFile {
+		job.mu.Unlock()
+		if verifyErr != nil {
+			return TransferCommitReply{}, verifyErr
+		}
+		return TransferCommitReply{}, errors.New("传输会话已被关闭，提交已取消")
+	}
+	if verifyErr != nil {
+		job.mu.Unlock()
+		return TransferCommitReply{}, verifyErr
+	}
+	if !stringsEqualFoldHex(actualHex, req.TotalSHA256) {
+		clear(job.bitmap)
+		job.doneChunks = 0
+		job.chunksSinceS = 0
+		verifyErr := fmt.Errorf("整文件 SHA-256 校验不一致（期望 %s，实际 %s），请重新发送", req.TotalSHA256, actualHex)
+		if err := job.saveMetaLocked(); err != nil {
+			if rmErr := job.root.Remove(job.relMeta); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				verifyErr = errors.Join(verifyErr, fmt.Errorf("无法清除无效的断点记录：%w", rmErr))
+			}
+		}
+		job.mu.Unlock()
+		return TransferCommitReply{}, verifyErr
+	}
+
+	closeErr := job.partFile.Close()
+	job.partFile = nil
+	var backupDisplay string
+	var info os.FileInfo
+	if closeErr == nil {
+		var relBak string
+		if job.externalPart != "" {
+			info, closeErr = r.box.commitStagedRollbackUpload(ctx, sessDone, job, actualHex)
+		} else if job.targetSHA != "" || r.box != nil {
+			// 通过 FSBox 两级路径协调锁原子替换落盘，防止与并发 Edit/Delete/Move 踩踏
+			relBak, info, closeErr = r.box.commitReceivedPart(ctx, sessDone, job.root, job.destVirtPath, job.relPart, job.relFinal, job.fileMode, job.targetSHA, actualHex, preserveExistingBak)
+		} else {
+			relBak, closeErr = replaceReceivedFileInRootOpt(job.root, job.relPart, job.relFinal, preserveExistingBak)
+			if closeErr == nil {
+				_ = job.root.Chmod(job.relFinal, job.fileMode)
+				if saved, oErr := job.root.Open(job.relFinal); oErr == nil {
+					info, _ = saved.Stat()
+					_ = saved.Close()
+				}
+			}
+		}
+		if relBak != "" {
+			backupDisplay = job.finalDisplay + ".assist.bak"
+		}
+	}
+	if closeErr != nil {
+		var reopenErr error
+		if job.externalPart != "" {
+			job.partFile, reopenErr = os.OpenFile(job.externalPart, os.O_RDWR, 0)
+		} else {
+			job.partFile, reopenErr = job.root.OpenFile(job.relPart, os.O_RDWR, 0)
+		}
+		if reopenErr != nil {
+			job.removeGuardedPart()
+			job.closeRootIfOwned()
+			job.mu.Unlock()
+			r.mu.Lock()
+			if r.jobs != nil {
+				delete(r.jobs, job.tid)
+			}
+			r.mu.Unlock()
+			return TransferCommitReply{}, errors.Join(closeErr, fmt.Errorf("重新打开临时接收文件失败：%w", reopenErr))
+		}
+		job.mu.Unlock()
+		return TransferCommitReply{}, closeErr
+	}
+
+	if job.relMeta != "" {
+		_ = job.root.Remove(job.relMeta)
+	}
+	if job.externalPart != "" {
+		job.removeGuardedPart()
+	}
+	job.closeRootIfOwned()
+
+	reply := TransferCommitReply{
+		SavedPath:   job.finalDisplay,
+		BackupPath:  backupDisplay,
+		VerifiedSHA: actualHex,
+		Size:        job.fileSize,
+	}
+	job.committed = &reply
+	job.mu.Unlock()
+
+	// 注册表更新严格置于 job.mu 之外，彻底杜绝 job.mu -> r.mu 锁逆序。
+	r.mu.Lock()
+	if r.jobs != nil {
+		delete(r.jobs, job.tid)
+	}
+	if backupDisplay != "" && r.backedUp != nil {
+		r.backedUp[bakKey] = true
+	}
+	if !r.closed {
+		r.recent = slices.DeleteFunc(r.recent, func(previous completedReceiveJob) bool {
+			return sameTransferPath(previous.reply.SavedPath, job.finalDisplay)
+		})
+		if info != nil {
+			const recentCommitLimit = 32
+			if len(r.recent) == recentCommitLimit {
+				copy(r.recent, r.recent[1:])
+				r.recent = r.recent[:recentCommitLimit-1]
+			}
+			r.recent = append(r.recent, completedReceiveJob{job.tid, reply, info, job.targetSHA})
+		}
+	}
+	r.mu.Unlock()
+
+	if r.onEvent != nil {
+		r.onEvent(fmt.Sprintf("文件接收完成并校验通过：%s（SHA256=%s...）", reply.SavedPath, reply.VerifiedSHA[:12]))
+	}
+	if r.audit != nil {
+		r.audit.Record("B", "transfer_commit", reply.SavedPath, fmt.Sprintf("size=%d sha256=%s", reply.Size, reply.VerifiedSHA), true, nil)
+	}
+	return reply, nil
+}
+
+// hashPartFileInterruptible 在不持有会话锁的前提下完成截断、落盘与可中断整文件哈希。
+func hashPartFileInterruptible(
+	ctx context.Context,
+	sessDone <-chan struct{},
+	abortCh <-chan struct{},
+	closeCh <-chan struct{},
+	pf *os.File,
+	size int64,
+) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := pf.Truncate(size); err != nil {
+		return "", err
+	}
+	if err := pf.Sync(); err != nil {
+		return "", err
+	}
+	if _, err := pf.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	hashCtx, cancel := context.WithTimeout(ctx, downloadHashTimeout(size))
+	defer cancel()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, downloadHashReader{
+		ctx:         hashCtx,
+		sessionDone: sessDone,
+		abortCh:     abortCh,
+		closeCh:     closeCh,
+		source:      io.LimitReader(pf, size),
+	}); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// checkProjectParents 确保项目路径没有通过符号链接或目录联接重定向。
+func checkProjectParents(root *os.Root, rel string, create bool) error {
+	parent := filepath.Dir(rel)
+	if parent == "." {
+		return nil
+	}
+	current := ""
+	for _, component := range strings.Split(filepath.ToSlash(parent), "/") {
+		current = filepath.Join(current, component)
+		info, err := root.Lstat(current)
+		if create && errors.Is(err, os.ErrNotExist) {
+			if err := root.Mkdir(current, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+				return err
+			}
+			info, err = root.Lstat(current)
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return ErrRemoteFileConflict
+		}
+	}
+	return nil
+}
+
+// checkProjectTarget 核对项目基线与当前目标，并在读完后重新检查文件身份。
+func checkProjectTarget(ctx context.Context, sessDone <-chan struct{}, root *os.Root, rel, expectedSHA, newSHA string) (os.FileInfo, bool, error) {
+	if err := checkProjectParents(root, rel, false); err != nil {
+		return nil, false, err
+	}
+	info, err := root.Lstat(rel)
+	if expectedSHA == transferTargetMissing && errors.Is(err, os.ErrNotExist) {
+		return nil, false, ctx.Err()
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, ErrRemoteFileConflict
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !os.SameFile(info, opened) {
+		return nil, false, ErrRemoteFileConflict
+	}
+	actualSHA, err := hashDownloadFile(ctx, sessDone, io.LimitReader(f, info.Size()))
+	if err != nil {
+		return nil, false, err
+	}
+	if err := checkProjectParents(root, rel, false); err != nil {
+		return nil, false, err
+	}
+	current, err := root.Lstat(rel)
+	if err != nil {
+		return nil, false, err
+	}
+	if !os.SameFile(info, current) || info.Size() != current.Size() || !info.ModTime().Equal(current.ModTime()) {
+		return nil, false, ErrRemoteFileConflict
+	}
+	alreadyApplied := stringsEqualFoldHex(actualSHA, newSHA)
+	if !alreadyApplied && !stringsEqualFoldHex(actualSHA, expectedSHA) {
+		return nil, false, ErrRemoteFileConflict
+	}
+	return current, alreadyApplied, ctx.Err()
+}
+
+func commitProjectFile(ctx context.Context, sessDone <-chan struct{}, root *os.Root, part, final string, mode os.FileMode, targetSHA, newSHA string) (os.FileInfo, error) {
+	previous, alreadyApplied, err := checkProjectTarget(ctx, sessDone, root, final, targetSHA, newSHA)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrRemoteFileConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	if alreadyApplied {
+		_ = root.Remove(part)
+		return previous, nil
+	}
+	if previous != nil {
+		mode = previous.Mode().Perm()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := root.Chmod(part, mode); err != nil {
+		return nil, err
+	}
+	if previous == nil {
+		// Link 原子地要求目标仍不存在，避免和本机新建文件互相覆盖。
+		if err := root.Link(part, final); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return nil, ErrRemoteFileConflict
+			}
+			return nil, err
+		}
+		_ = root.Remove(part)
+	} else if err := root.Rename(part, final); err != nil {
+		return nil, err
+	}
+	info, _ := root.Stat(final)
+	return info, nil
+}
+
+func replaceReceivedFileInRoot(root *os.Root, relPart, relFinal string) (string, error) {
+	return replaceReceivedFileInRootOpt(root, relPart, relFinal, false)
+}
+
+func replaceReceivedFileInRootOpt(root *os.Root, relPart, relFinal string, preserveExistingBak bool) (string, error) {
+	relBackup := ""
+	keptInitialBak := false
+	st, err := root.Lstat(relFinal)
+	switch {
+	case err == nil:
+		if st.IsDir() {
+			return "", errors.New("提交目标已是目录")
+		}
+		relBackup = relFinal + ".assist.bak"
+		bSt, bErr := root.Lstat(relBackup)
+		if bErr == nil {
+			if bSt.IsDir() {
+				return "", fmt.Errorf("备份路径 %s 已是目录，无法覆盖", relBackup)
+			}
+			if preserveExistingBak && bSt.Mode().IsRegular() {
+				// 同会话内二次上传覆盖：保留本场会话首次改动前的最初原版 .assist.bak，不冲掉用户真原件。
+				keptInitialBak = true
+			} else {
+				_ = root.Remove(relBackup)
+			}
+		}
+		if !keptInitialBak {
+			if err := root.Rename(relFinal, relBackup); err != nil {
+				return "", fmt.Errorf("备份原目标文件失败：%w", err)
+			}
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return "", fmt.Errorf("检查提交目标失败：%w", err)
+	}
+
+	if err := root.Rename(relPart, relFinal); err != nil {
+		commitErr := fmt.Errorf("提交目标文件失败：%w", err)
+		if relBackup != "" && !keptInitialBak {
+			if _, err := root.Lstat(relFinal); !errors.Is(err, os.ErrNotExist) {
+				return "", errors.Join(commitErr, fmt.Errorf("无法安全恢复原目标，原文件仍在 %s", relBackup))
+			}
+			if err := root.Rename(relBackup, relFinal); err != nil {
+				return "", errors.Join(commitErr, fmt.Errorf("恢复原目标文件失败，备份文件位于 %s：%w", relBackup, err))
+			}
+		}
+		return "", commitErr
+	}
+	return relBackup, nil
+}
+
+func (j *activeReceiveJob) saveMetaLocked() error {
+	if j.relMeta == "" {
+		return nil
+	}
+	if j.root == nil {
+		return errors.New("目标根句柄已关闭")
+	}
+	pm := persistedTransferMeta{
+		TransferID:  hex.EncodeToString(j.tid[:]),
+		FileName:    filepath.Base(j.relFinal),
+		FileSize:    j.fileSize,
+		BlockSize:   j.blockSize,
+		TotalChunks: j.totalChunks,
+		Fingerprint: j.fingerprint,
+		Bitmap:      j.bitmap,
+	}
+	raw, err := json.Marshal(pm)
+	if err != nil {
+		return err
+	}
+	tmp := j.relMeta + ".tmp"
+	if err := j.root.WriteFile(tmp, raw, 0600); err != nil {
+		return err
+	}
+	return j.root.Rename(tmp, j.relMeta)
+}
+
+func (j *activeReceiveJob) removeGuardedPart() {
+	if j.externalPart != "" {
+		_ = os.Remove(j.externalPart)
+	} else if j.targetSHA != "" && j.root != nil {
+		_ = jobRemoveQuiet(j.root, j.relPart)
+	}
+}
+
+func jobRemoveQuiet(root *os.Root, rel string) error {
+	if root == nil || rel == "" {
+		return nil
+	}
+	return root.Remove(rel)
+}
+
+func MaxFrameChunkCap() int { return 2 << 20 }
+
+func hasBit(bm []byte, idx uint32) bool {
+	byteIdx := int(idx / 8)
+	if byteIdx >= len(bm) {
+		return false
+	}
+	return (bm[byteIdx] & (1 << (idx % 8))) != 0
+}
+
+func setBit(bm []byte, idx uint32) {
+	byteIdx := int(idx / 8)
+	if byteIdx < len(bm) {
+		bm[byteIdx] |= 1 << (idx % 8)
+	}
+}
+
+func clearBit(bm []byte, idx uint32) {
+	byteIdx := int(idx / 8)
+	if byteIdx < len(bm) {
+		bm[byteIdx] &^= 1 << (idx % 8)
+	}
+}
+
+func countBitmapOnes(bm []byte, total uint32) uint32 {
+	var n uint32
+	for i := uint32(0); i < total; i++ {
+		if hasBit(bm, i) {
+			n++
+		}
+	}
+	return n
+}
+
+func stringsEqualFoldHex(a, b string) bool {
+	return a != "" && len(a) == len(b) && strings.EqualFold(a, b)
+}
