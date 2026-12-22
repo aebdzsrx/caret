@@ -398,28 +398,24 @@ func RunAICLI(ctx context.Context, paths RuntimePaths, args []string) int {
 		if len(filtered) < 3 {
 			return cliFail("用法: remote-assist --ai edit <path> <target> <replacement> [--all]")
 		}
-		var currentSHA string
-		if st, rlRaw, rlErr := callActiveSessionHTTP(ctx, sess, http.MethodPost, "/v1/files/read_lines", map[string]any{
-			"path":       filtered[0],
-			"start_line": 1,
-			"end_line":   1,
-		}); rlErr == nil && st == http.StatusOK {
-			var rl ReadLinesReply
-			if json.Unmarshal(rlRaw, &rl) == nil {
-				currentSHA = rl.SHA256
-			}
+		st, raw, err := callActiveSessionHTTP(ctx, sess, http.MethodPost, "/v1/files/read_lines", map[string]any{
+			"path": filtered[0], "hash_only": true, "start_line": 1, "end_line": 1,
+		})
+		if err != nil {
+			return cliFail("无法取得编辑基线 SHA-256，未修改远端：" + err.Error())
 		}
-		reqMap := map[string]any{
-			"path":          filtered[0],
-			"target":        filtered[1],
-			"replacement":   filtered[2],
-			"replace_all":   replaceAll,
-			"expect_unique": !replaceAll,
+		if st != http.StatusOK {
+			writeRawOrPrettyJSON(os.Stdout, raw)
+			return 1
 		}
-		if currentSHA != "" {
-			reqMap["expected_sha256"] = currentSHA
+		var rl ReadLinesReply
+		if json.Unmarshal(raw, &rl) != nil || !validTransferSHA(rl.SHA256) {
+			return cliFail("无法取得编辑基线 SHA-256，未修改远端（请确认两端版本及文件大小）")
 		}
-		return execRoute("/v1/files/edit", reqMap)
+		return execRoute("/v1/files/edit", map[string]any{
+			"path": filtered[0], "target": filtered[1], "replacement": filtered[2],
+			"replace_all": replaceAll, "expect_unique": !replaceAll, "expected_sha256": rl.SHA256,
+		})
 
 	case "write":
 		if len(rest) < 2 {

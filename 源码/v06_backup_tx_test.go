@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -594,5 +595,140 @@ func TestV07EditorEnvParseAndTailExtract(t *testing.T) {
 	}
 	if got := extractTailLines("a\r\nb\r\nc", false, 2); !slices.Equal(got, []string{"b", "c"}) {
 		t.Fatalf("extractTailLines CRLF got %v", got)
+	}
+}
+
+func TestV07InteractiveEditorSelectDefaultAndFallback(t *testing.T) {
+	// 1. Windows 环境下探测列表必须始终包含记事本兜底项
+	if runtime.GOOS == "windows" {
+		detected := detectLocalFileEditors()
+		hasNotepad := false
+		for _, opt := range detected {
+			if opt.ID == localEditorNotepadID && strings.TrimSpace(opt.Exe) != "" {
+				hasNotepad = true
+				break
+			}
+		}
+		if !hasNotepad {
+			t.Fatalf("expected detectLocalFileEditors to always include notepad fallback on Windows, got %+v", detected)
+		}
+	}
+
+	// 2. 默认编辑器持久化读写、清理及损坏 JSON 容错
+	workDir := t.TempDir()
+	prefSample := localEditorOption{ID: "cursor", Label: "Cursor", Exe: `/fake/cursor`}
+	if err := saveDefaultEditorPref(workDir, prefSample); err != nil {
+		t.Fatalf("saveDefaultEditorPref failed: %v", err)
+	}
+	if loaded := loadDefaultEditorPref(workDir); loaded.EditorID != "cursor" || loaded.Label != "Cursor" {
+		t.Fatalf("loadDefaultEditorPref mismatch: %+v", loaded)
+	}
+	if err := os.WriteFile(editorPrefPath(workDir), []byte("{broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if loaded := loadDefaultEditorPref(workDir); loaded.EditorID != "" {
+		t.Fatalf("corrupt editor-pref.json should gracefully fallback to empty, got %+v", loaded)
+	}
+	if err := clearDefaultEditorPref(workDir); err != nil {
+		t.Fatalf("clearDefaultEditorPref failed: %v", err)
+	}
+
+	// 准备模拟环境：VS Code、Cursor 与 记事本兜底
+	mockDetector := func() []localEditorOption {
+		return []localEditorOption{
+			{ID: "vscode", Label: "VS Code", Exe: `/mock/code`},
+			{ID: "cursor", Label: "Cursor", Exe: `/mock/cursor`},
+			{ID: localEditorNotepadID, Label: "记事本 (Windows Notepad · 系统兜底)", Exe: `/mock/notepad.exe`},
+		}
+	}
+	scriptedPrompt := func(inputs ...string) editorPromptFn {
+		idx := 0
+		return func(ctx context.Context, _ string) (string, error) {
+			if idx >= len(inputs) {
+				return "", fmt.Errorf("unexpected extra prompt call at index %d", idx)
+			}
+			val := inputs[idx]
+			idx++
+			return val, nil
+		}
+	}
+
+	ctx := t.Context()
+	targetFile := filepath.Join(t.TempDir(), "app.conf")
+
+	// 3. 首次选择 VS Code 并设默认 -> 下次打开直接走默认，零询问
+	var launchedIDs []string
+	okLauncher := func(opt localEditorOption, _ string) error {
+		launchedIDs = append(launchedIDs, opt.ID)
+		return nil
+	}
+	chosen, launched, err := selectAndOpenLocalFileEditorWith(ctx, workDir, targetFile, false, mockDetector, okLauncher, scriptedPrompt("1", "y"))
+	if err != nil || !launched || chosen.ID != "vscode" {
+		t.Fatalf("initial pick mismatch: chosen=%+v launched=%v err=%v", chosen, launched, err)
+	}
+	if loaded := loadDefaultEditorPref(workDir); loaded.EditorID != "vscode" {
+		t.Fatalf("expected vscode saved as default, got %+v", loaded)
+	}
+
+	chosen, launched, err = selectAndOpenLocalFileEditorWith(ctx, workDir, targetFile, false, mockDetector, okLauncher, func(context.Context, string) (string, error) {
+		t.Fatal("should not prompt when saved default editor succeeds")
+		return "", nil
+	})
+	if err != nil || !launched || chosen.ID != "vscode" {
+		t.Fatalf("saved default fast path mismatch: chosen=%+v launched=%v err=%v", chosen, launched, err)
+	}
+
+	// 4. 默认打开失败 -> 自动重询 -> 改选 Cursor 也失败 -> 再次重询 -> 选记事本成功并覆盖默认
+	launchedIDs = nil
+	onlyNotepadLauncher := func(opt localEditorOption, _ string) error {
+		launchedIDs = append(launchedIDs, opt.ID)
+		if opt.ID == localEditorNotepadID {
+			return nil
+		}
+		return errors.New("simulated launch failure")
+	}
+	chosen, launched, err = selectAndOpenLocalFileEditorWith(ctx, workDir, targetFile, false, mockDetector, onlyNotepadLauncher, scriptedPrompt("2", "3", "y"))
+	if err != nil || !launched || chosen.ID != localEditorNotepadID {
+		t.Fatalf("fallback after default+choice failure mismatch: chosen=%+v launched=%v err=%v", chosen, launched, err)
+	}
+	if !slices.Equal(launchedIDs, []string{"vscode", "cursor", localEditorNotepadID}) {
+		t.Fatalf("expected sequential launch attempts [vscode cursor notepad], got %v", launchedIDs)
+	}
+	if loaded := loadDefaultEditorPref(workDir); loaded.EditorID != localEditorNotepadID {
+		t.Fatalf("expected default updated to notepad, got %+v", loaded)
+	}
+
+	// 5. 强制重选时选单次失败后再按 0 手动打开，不得破坏原有已保存的默认偏好
+	chosen, launched, err = selectAndOpenLocalFileEditorWith(ctx, workDir, targetFile, true, mockDetector, onlyNotepadLauncher, scriptedPrompt("1", "0"))
+	if err != nil || launched || chosen.ID != localEditorManualID {
+		t.Fatalf("manual fallback after one-off failure mismatch: chosen=%+v launched=%v err=%v", chosen, launched, err)
+	}
+	if loaded := loadDefaultEditorPref(workDir); loaded.EditorID != localEditorNotepadID {
+		t.Fatalf("manual cancel should preserve existing default notepad, got %+v", loaded)
+	}
+
+	// 6. forceAsk 下按 d 清除默认 -> 重绘菜单选记事本且输入 n 不设默认 -> 配置必须保持清空
+	chosen, launched, err = selectAndOpenLocalFileEditorWith(ctx, workDir, targetFile, true, mockDetector, okLauncher, scriptedPrompt("d", "3", "n"))
+	if err != nil || !launched || chosen.ID != localEditorNotepadID {
+		t.Fatalf("clear default then pick mismatch: chosen=%+v launched=%v err=%v", chosen, launched, err)
+	}
+	if loaded := loadDefaultEditorPref(workDir); loaded.EditorID != "" {
+		t.Fatalf("expected default cleared after d + n, got %+v", loaded)
+	}
+}
+
+func TestV07SpawnDetachedImmediateFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		if err := spawnDetachedEditor("cmd.exe", []string{"/c", "exit", "1"}); err == nil {
+			t.Fatal("expected immediate non-zero exit from cmd.exe to report launch failure")
+		}
+	} else {
+		if err := spawnDetachedEditor("sh", []string{"-c", "exit 1"}); err == nil {
+			t.Fatal("expected immediate non-zero exit from sh to report launch failure")
+		}
+	}
+	missing := filepath.Join(t.TempDir(), "nonexistent-editor-binary")
+	if err := spawnDetachedEditor(missing, []string{"file.txt"}); err == nil {
+		t.Fatal("expected missing editor executable to return error")
 	}
 }

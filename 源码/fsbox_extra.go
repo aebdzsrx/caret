@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -44,16 +45,18 @@ type ReadLinesRequest struct {
 	Path      string `json:"path"`
 	StartLine int    `json:"start_line"`
 	EndLine   int    `json:"end_line"`
+	HashOnly  bool   `json:"hash_only,omitempty"`
 }
 
 type ReadLinesReply struct {
-	Path       string `json:"path"`
-	StartLine  int    `json:"start_line"`
-	EndLine    int    `json:"end_line"`
-	TotalLines int    `json:"total_lines"`
-	HasMore    bool   `json:"has_more"`
-	Content    string `json:"content"`
-	SHA256     string `json:"sha256,omitempty"`
+	Path            string `json:"path"`
+	StartLine       int    `json:"start_line"`
+	EndLine         int    `json:"end_line"`
+	TotalLines      int    `json:"total_lines"`
+	TotalLinesKnown bool   `json:"total_lines_known"`
+	HasMore         bool   `json:"has_more"`
+	Content         string `json:"content"`
+	SHA256          string `json:"sha256,omitempty"`
 }
 
 type SearchRequest struct {
@@ -134,16 +137,31 @@ func (b *FSBox) ReadLines(req ReadLinesRequest) (ReadLinesReply, error) {
 	}
 
 	size := openedFi.Size()
+	if req.HashOnly {
+		if size > MaxStreamEditSize {
+			return ReadLinesReply{}, fmt.Errorf("文件超过 %d MiB 编辑上限", MaxStreamEditSize>>20)
+		}
+		h := sha256.New()
+		n, err := io.Copy(h, io.LimitReader(f, MaxStreamEditSize+1))
+		if err != nil {
+			return ReadLinesReply{}, err
+		}
+		if after, err := f.Stat(); err != nil || n != size || after.Size() != size || !after.ModTime().Equal(fi.ModTime()) {
+			return ReadLinesReply{}, errors.New("读取期间目标文件已变化，请重试")
+		}
+		return ReadLinesReply{Path: disp, SHA256: hex.EncodeToString(h.Sum(nil))}, nil
+	}
 	if size == 0 {
 		emptySum := sha256.Sum256(nil)
 		return ReadLinesReply{
-			Path:       disp,
-			StartLine:  startLine,
-			EndLine:    0,
-			TotalLines: 0,
-			HasMore:    false,
-			Content:    "",
-			SHA256:     hex.EncodeToString(emptySum[:]),
+			Path:            disp,
+			StartLine:       startLine,
+			EndLine:         0,
+			TotalLines:      0,
+			TotalLinesKnown: true,
+			HasMore:         false,
+			Content:         "",
+			SHA256:          hex.EncodeToString(emptySum[:]),
 		}, nil
 	}
 
@@ -209,7 +227,7 @@ func (b *FSBox) ReadLines(req ReadLinesRequest) (ReadLinesReply, error) {
 				Path:       disp,
 				StartLine:  actualStart,
 				EndLine:    actualEnd,
-				TotalLines: curLine,
+				TotalLines: 0,
 				HasMore:    true,
 				Content:    outBuilder.String(),
 			}, nil
@@ -228,13 +246,14 @@ func (b *FSBox) ReadLines(req ReadLinesRequest) (ReadLinesReply, error) {
 		hexSum = hex.EncodeToString(hasher.Sum(nil))
 	}
 	return ReadLinesReply{
-		Path:       disp,
-		StartLine:  actualStart,
-		EndLine:    actualEnd,
-		TotalLines: curLine,
-		HasMore:    hasMore,
-		Content:    outBuilder.String(),
-		SHA256:     hexSum,
+		Path:            disp,
+		StartLine:       actualStart,
+		EndLine:         actualEnd,
+		TotalLines:      curLine,
+		TotalLinesKnown: true,
+		HasMore:         hasMore,
+		Content:         outBuilder.String(),
+		SHA256:          hexSum,
 	}, nil
 }
 
@@ -585,9 +604,7 @@ func (b *FSBox) UnpackTarGz(ctx context.Context, rawDestDir string, r io.Reader)
 		if err := b.checkRollbackPathsForAction("archive.upload", []string{rawDestDir}); err != nil {
 			return 0, err
 		}
-		files, err := b.unpackTarGz(ctx, rawDestDir, r)
-		b.fullBackup.FinishBatchOp(files)
-		return files, err
+		return b.unpackTarGz(ctx, rawDestDir, r)
 	}
 	var files int
 	err := b.mutateWithRollback("archive.upload", []string{rawDestDir}, func() error {
@@ -598,7 +615,7 @@ func (b *FSBox) UnpackTarGz(ctx context.Context, rawDestDir string, r io.Reader)
 	return files, err
 }
 
-func (b *FSBox) unpackTarGz(ctx context.Context, rawDestDir string, r io.Reader) (int, error) {
+func (b *FSBox) unpackTarGz(ctx context.Context, rawDestDir string, r io.Reader) (files int, retErr error) {
 	b.treeMu.Lock()
 	defer b.treeMu.Unlock()
 
@@ -606,7 +623,7 @@ func (b *FSBox) unpackTarGz(ctx context.Context, rawDestDir string, r io.Reader)
 	if strings.TrimSpace(dest) == "" {
 		dest = "."
 	}
-	root, closeRoot, rel, _, hostBase, isWinRoot, err := b.resolveRoot(dest)
+	root, closeRoot, rel, _, _, isWinRoot, err := b.resolveRoot(dest)
 	if err != nil {
 		return 0, err
 	}
@@ -615,9 +632,6 @@ func (b *FSBox) unpackTarGz(ctx context.Context, rawDestDir string, r io.Reader)
 	}
 	if isWinRoot {
 		return 0, errors.New("Windows 全盘模式下请指定具体盘符下的目录作为解压目标")
-	}
-	if b.fullBackup != nil {
-		b.fullBackup.RecordMissingAncestorsBeforeMkdir(filepath.Join(hostBase, "__probe__"))
 	}
 	rootBase := root.Name()
 	checkTarget := func(destRelSlash string) error {
@@ -628,18 +642,39 @@ func (b *FSBox) unpackTarGz(ctx context.Context, rawDestDir string, r io.Reader)
 			}
 			return errors.New("该操作会影响 B 端的回滚存档")
 		}
-		if b.fullBackup != nil {
-			return b.fullBackup.BeforeSingleHostTarget(b.abortDone(), hostTarget, filepath.ToSlash(hostTarget), false)
-		}
 		return nil
 	}
-	afterEntry := func(destRelSlash string) {
-		if b.fullBackup != nil {
-			hostTarget := filepath.Join(rootBase, filepath.FromSlash(destRelSlash))
-			b.fullBackup.AfterSingleHostTarget(b.abortDone(), hostTarget, filepath.ToSlash(hostTarget), "", false, false)
+	s := b.fullBackup
+	if s == nil {
+		return unpackRootTarGz(ctx, root, rel, r, false, b.rollback != nil, checkTarget)
+	}
+	var pending *archiveIntent
+	if s.Mode() == BackupModeDeepTx {
+		// Remove any incomplete trailing record from a prior failed append before continuing.
+		if err := s.startArchive(); err != nil {
+			return 0, err
 		}
 	}
-	return unpackRootTarGzWithHooks(ctx, root, rel, r, false, b.rollback != nil, checkTarget, afterEntry)
+	defer func() { retErr = errors.Join(retErr, s.finishArchive(files, pending)) }()
+	before := func(destRel string, after fullFileSnap) error {
+		host := filepath.Join(rootBase, filepath.FromSlash(destRel))
+		if s.Mode() == BackupModeDeepTx {
+			var err error
+			pending, err = s.beforeArchivePublish(b.abortDone(), host, after)
+			return err
+		}
+		return s.BeforeSingleHostTarget(b.abortDone(), host, filepath.ToSlash(host), false)
+	}
+	after := func(destRel string, snap fullFileSnap) {
+		if pending != nil {
+			s.afterArchivePublish(*pending)
+			pending = nil
+		} else {
+			host := filepath.Join(rootBase, filepath.FromSlash(destRel))
+			s.AfterSingleHostTarget(b.abortDone(), host, filepath.ToSlash(host), snap.SHA, false, false)
+		}
+	}
+	return unpackRootTarGzWithHooks(ctx, root, rel, r, false, b.rollback != nil, checkTarget, before, after)
 }
 
 // PackLocalDirTarGz 将本机目录（或单文件）通过 *os.Root 锁定安全打包为流式 tar.gz（供操控端上传目录使用）。
@@ -784,13 +819,7 @@ func packRootTarGz(ctx context.Context, root *os.Root, baseRel, disp string, w i
 				return cErr
 			}
 			if copied < size {
-				if project {
-					return fmt.Errorf("拉取时远端文件大小已改变：%s", archivePath)
-				}
-				// 打包期间源文件被截断变短时补齐零字节，防止破坏 tar 流帧边界
-				if _, zErr := io.CopyN(tw, zeroByteReader{}, size-copied); zErr != nil {
-					return zErr
-				}
+				return fmt.Errorf("打包时源文件被截短，已取消本次归档：%s", sanitizeSingleLine(archivePath))
 			}
 		}
 		if project {
@@ -909,12 +938,29 @@ func packRootTarGz(ctx context.Context, root *os.Root, baseRel, disp string, w i
 }
 
 func unpackRootTarGz(ctx context.Context, root *os.Root, baseRel string, r io.Reader, project, strictRollback bool, checkTarget func(string) error) (int, error) {
-	return unpackRootTarGzWithHooks(ctx, root, baseRel, r, project, strictRollback, checkTarget, nil)
+	return unpackRootTarGzWithHooks(ctx, root, baseRel, r, project, strictRollback, checkTarget, nil, nil)
 }
 
-func unpackRootTarGzWithHooks(ctx context.Context, root *os.Root, baseRel string, r io.Reader, project, strictRollback bool, checkTarget func(string) error, afterEntry func(string)) (int, error) {
+func unpackRootTarGzWithHooks(ctx context.Context, root *os.Root, baseRel string, r io.Reader, project, strictRollback bool, checkTarget func(string) error, beforeEntry func(string, fullFileSnap) error, afterEntry func(string, fullFileSnap)) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	makeDirs := func(rel string) error {
+		if beforeEntry == nil {
+			return mkdirAllInRoot(root, rel)
+		}
+		if _, err := root.Lstat(filepath.FromSlash(rel)); !errors.Is(err, fs.ErrNotExist) {
+			return mkdirAllInRoot(root, rel)
+		}
+		snap := fullFileSnap{Existed: true, IsDir: true}
+		if err := beforeEntry(rel, snap); err != nil {
+			return err
+		}
+		if err := mkdirAllInRoot(root, rel); err != nil {
+			return err
+		}
+		afterEntry(rel, snap)
+		return nil
 	}
 	if baseRel != "." && baseRel != "" {
 		nativeBase := filepath.FromSlash(baseRel)
@@ -923,7 +969,7 @@ func unpackRootTarGzWithHooks(ctx context.Context, root *os.Root, baseRel string
 				return 0, errors.New("解压目标路径已存在但不是普通目录")
 			}
 		} else if errors.Is(err, os.ErrNotExist) {
-			if err := mkdirAllInRoot(root, baseRel); err != nil {
+			if err := makeDirs(baseRel); err != nil {
 				return 0, fmt.Errorf("无法创建解压目标目录：%w", err)
 			}
 		} else {
@@ -1010,11 +1056,8 @@ func unpackRootTarGzWithHooks(ctx context.Context, root *os.Root, baseRel string
 				}
 				continue
 			}
-			if err := mkdirAllInRoot(root, destDirSlash); err != nil {
+			if err := makeDirs(destDirSlash); err != nil {
 				return fileCount, fmt.Errorf("创建归档子目录 %s 失败：%w", cleanEntry, err)
-			}
-			if afterEntry != nil {
-				afterEntry(destDirSlash)
 			}
 
 		case tar.TypeReg, tar.TypeRegA:
@@ -1030,7 +1073,7 @@ func unpackRootTarGzWithHooks(ctx context.Context, root *os.Root, baseRel string
 
 			destFileSlash := joinRel(baseRel, cleanEntry)
 			parentSlash := path.Dir(destFileSlash)
-			if err := mkdirAllInRoot(root, parentSlash); err != nil {
+			if err := makeDirs(parentSlash); err != nil {
 				return fileCount, fmt.Errorf("创建父目录失败：%w", err)
 			}
 
@@ -1056,7 +1099,20 @@ func unpackRootTarGzWithHooks(ctx context.Context, root *os.Root, baseRel string
 			if oErr != nil {
 				return fileCount, fmt.Errorf("创建解压临时文件失败：%w", oErr)
 			}
-			n, cErr := copyWithContext(ctx, tf, io.LimitReader(tr, hdr.Size+1))
+			var dst io.Writer = tf
+			snap := fullFileSnap{Existed: true, Mode: perm, Size: hdr.Size}
+			var digest hash.Hash
+			if beforeEntry != nil {
+				digest = sha256.New()
+				dst = io.MultiWriter(tf, digest)
+			}
+			n, cErr := copyWithContext(ctx, dst, io.LimitReader(tr, hdr.Size+1))
+			if cErr == nil && digest != nil {
+				snap.SHA = hex.EncodeToString(digest.Sum(nil))
+				if info, err := tf.Stat(); err == nil {
+					snap.Modified, snap.Mode = info.ModTime().UTC(), info.Mode()
+				}
+			}
 			closeErr := tf.Close()
 			if cErr != nil || closeErr != nil || n != hdr.Size {
 				_ = root.Remove(nativeTmp)
@@ -1069,12 +1125,18 @@ func unpackRootTarGzWithHooks(ctx context.Context, root *os.Root, baseRel string
 				return fileCount, fmt.Errorf("归档文件 %s 数据长度与头部声明不符", cleanEntry)
 			}
 
+			if beforeEntry != nil {
+				if err := beforeEntry(destFileSlash, snap); err != nil {
+					_ = root.Remove(nativeTmp)
+					return fileCount, err
+				}
+			}
 			if rErr := root.Rename(nativeTmp, nativeFinal); rErr != nil {
 				_ = root.Remove(nativeTmp)
 				return fileCount, fmt.Errorf("落盘归档文件 %s 失败：%w", cleanEntry, rErr)
 			}
 			if afterEntry != nil {
-				afterEntry(destFileSlash)
+				afterEntry(destFileSlash, snap)
 			}
 			totalWritten += n
 			fileCount++
@@ -1120,13 +1182,6 @@ func sanitizeTarEntryPath(rawName string) (clean string, isRootSelf bool, err er
 		return "", false, fmt.Errorf("归档路径层级超过 %d 层上限", maxArchiveDepth)
 	}
 	return cleaned, false, nil
-}
-
-type zeroByteReader struct{}
-
-func (zeroByteReader) Read(p []byte) (int, error) {
-	clear(p)
-	return len(p), nil
 }
 
 func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {

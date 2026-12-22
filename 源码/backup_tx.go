@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -66,6 +67,8 @@ type BackupTxReply struct {
 	TotalProtectedFiles   int              `json:"total_protected_files"`
 	BackupBytes           int64            `json:"backup_bytes"`
 	DiskFreeBytes         uint64           `json:"disk_free_bytes,omitempty"`
+	Complete              *bool            `json:"complete,omitempty"`
+	FilteredDirs          []string         `json:"filtered_dirs,omitempty"`
 	Warnings              []string         `json:"warnings,omitempty"`
 	RecentTransactions    []BackupTxRecord `json:"recent_transactions,omitempty"`
 	Message               string           `json:"message"`
@@ -81,12 +84,13 @@ type fullFileSnap struct {
 }
 
 type fullBackupEntry struct {
-	Key       string       `json:"key"`
-	HostPath  string       `json:"host_path"`
-	VirtPath  string       `json:"virt_path"`
-	Baseline  fullFileSnap `json:"baseline"`
-	LastKnown fullFileSnap `json:"last_known"`
-	Touched   bool         `json:"touched"`
+	Key           string       `json:"key"`
+	HostPath      string       `json:"host_path"`
+	VirtPath      string       `json:"virt_path"`
+	Baseline      fullFileSnap `json:"baseline"`
+	LastKnown     fullFileSnap `json:"last_known"`
+	Touched       bool         `json:"touched"`
+	PreserveMoved bool         `json:"preserve_moved,omitempty"`
 }
 
 type fullExecLogItem struct {
@@ -98,6 +102,7 @@ type fullExecLogItem struct {
 
 type fullBackupPersistedState struct {
 	BackupMode       string                      `json:"backup_mode"`
+	ArchiveSeq       uint64                      `json:"archive_seq,omitempty"`
 	OpCount          int                         `json:"op_count"`
 	TxSeq            int                         `json:"tx_seq,omitempty"`
 	BackupBytes      int64                       `json:"backup_bytes"`
@@ -117,8 +122,10 @@ type fullBackupSession struct {
 	box         *FSBox
 	freeSpaceFn func(string) (uint64, uint64)
 
-	mu    sync.Mutex
-	state fullBackupPersistedState
+	mutationMu sync.Mutex // 同一会话内文件 API 的变更与移动后追踪不可交错
+	mu         sync.Mutex
+	state      fullBackupPersistedState
+	archiveSeq uint64 // last intent even if not yet checkpointed
 }
 
 func effectiveSessionBackupMode(info rollbackSessionInfo) string {
@@ -288,6 +295,8 @@ type baselineStats struct {
 	alreadyProtected int
 	skippedFiles     int
 	warnings         []string
+	incomplete       bool
+	filteredDirs     []string
 }
 
 // resolveVirtualToHost 将虚拟路径解析为真实规范化宿主机路径与友好展示路径。
@@ -418,6 +427,8 @@ func (s *fullBackupSession) baselineHostPathLocked(
 	if info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
 		if stats != nil {
 			stats.skippedFiles++
+			stats.incomplete = true
+			stats.warnings = append(stats.warnings, fmt.Sprintf("不能留底链接或特殊文件：%s", virtDisp))
 		}
 		return nil
 	}
@@ -445,7 +456,8 @@ func (s *fullBackupSession) baselineHostPathLocked(
 		if rErr != nil {
 			if s.Mode() == BackupModeMicro || forTxPrepare {
 				if stats != nil {
-					stats.warnings = append(stats.warnings, fmt.Sprintf("跳过无权限子目录 %s: %v", virtDisp, rErr))
+					stats.incomplete = true
+					stats.warnings = append(stats.warnings, fmt.Sprintf("未能读取目录 %s: %v", virtDisp, rErr))
 				}
 				return nil
 			}
@@ -453,10 +465,12 @@ func (s *fullBackupSession) baselineHostPathLocked(
 		}
 		for _, child := range entries {
 			name := child.Name()
+			childVirt := strings.TrimRight(virtDisp, "/") + "/" + name
 			if forTxPrepare && child.IsDir() && shouldSkipHeavyDirInTxPrepare(name) {
+				stats.filteredDirs = append(stats.filteredDirs, childVirt)
 				continue
 			}
-			if child.Type()&fs.ModeSymlink != 0 {
+			if child.Type()&fs.ModeSymlink != 0 && !forTxPrepare {
 				continue
 			}
 			childHost := filepath.Join(actualHost, name)
@@ -464,15 +478,16 @@ func (s *fullBackupSession) baselineHostPathLocked(
 				continue
 			}
 			if walkCounter != nil {
-				*walkCounter++
-				if *walkCounter > maxTxPrepareWalkFiles {
-					if stats != nil {
-						stats.warnings = append(stats.warnings, fmt.Sprintf("目录预扫描达到单次 %d 文件上限，余下条目将在首次实际写入时自动留底", maxTxPrepareWalkFiles))
+				if *walkCounter >= maxTxPrepareWalkFiles {
+					if *walkCounter == maxTxPrepareWalkFiles {
+						stats.incomplete = true
+						stats.warnings = append(stats.warnings, fmt.Sprintf("目录预扫描达到 %d 项上限（%s），请缩小范围或声明具体待改文件", maxTxPrepareWalkFiles, childVirt))
+						*walkCounter++
 					}
 					return nil
 				}
+				*walkCounter++
 			}
-			childVirt := strings.TrimRight(virtDisp, "/") + "/" + name
 			if err := s.baselineHostPathLocked(abortCh, childHost, childVirt, true, forTxPrepare, walkCounter, stats); err != nil {
 				return err
 			}
@@ -587,7 +602,7 @@ func (s *fullBackupSession) baselineHostPathLocked(
 // inspectCurrentHostSnap 采集目标宿主机路径的最新磁盘快照（用于刷新会话内 LastKnown 及回滚前外部冲突校验）。
 func inspectCurrentHostSnap(abortCh <-chan struct{}, hostPath, knownSHA string, forceHashMax int64) (fullFileSnap, error) {
 	info, err := os.Lstat(hostPath)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return fullFileSnap{Existed: false}, nil
 	}
 	if err != nil {
@@ -634,34 +649,26 @@ func inspectCurrentHostSnap(abortCh <-chan struct{}, hostPath, knownSHA string, 
 	}, nil
 }
 
-func (s *fullBackupSession) refreshTrackedSubtreeLocked(abortCh <-chan struct{}, rootHost string, registerNewChildren bool) {
-	prefixKey := canonicalFullBackupKey(rootHost)
-	prefixSlash := strings.TrimSuffix(prefixKey, "/") + "/"
-
-	for k, entry := range s.state.Entries {
-		if k == prefixKey || strings.HasPrefix(k, prefixSlash) {
-			if snap, err := inspectCurrentHostSnap(abortCh, entry.HostPath, "", maxPostRefreshHashSize); err == nil {
-				entry.LastKnown = snap
-				entry.Touched = true
-			}
+func (s *fullBackupSession) refreshTrackedSubtreeLocked(abortCh <-chan struct{}, rootHost string) {
+	for _, entry := range s.state.Entries {
+		if !containsRollbackPath(rootHost, entry.HostPath) {
+			continue
+		}
+		if snap, err := inspectCurrentHostSnap(abortCh, entry.HostPath, "", maxPostRefreshHashSize); err == nil {
+			entry.LastKnown = snap
+			entry.Touched = true
 		}
 	}
+}
 
-	if !registerNewChildren {
+// recordMovedTargetsLocked tracks only the children that can safely be undone, and
+// attaches an explicit hold to skipped content (even on a previously tracked target).
+func (s *fullBackupSession) recordMovedTargetsLocked(abortCh <-chan struct{}, src, dst string) {
+	if canonicalFullBackupKey(src) == canonicalFullBackupKey(dst) {
 		return
 	}
-	info, err := os.Lstat(rootHost)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return
-	}
-	_ = filepath.WalkDir(rootHost, func(curPath string, d fs.DirEntry, walkErr error) error {
+	_ = filepath.WalkDir(dst, func(curPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return nil
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 		if s.isSkipProtectedHost(curPath) {
@@ -670,26 +677,27 @@ func (s *fullBackupSession) refreshTrackedSubtreeLocked(abortCh <-chan struct{},
 			}
 			return nil
 		}
+		rel, err := filepath.Rel(dst, curPath)
+		if err != nil {
+			return err
+		}
+		srcEntry := s.state.Entries[canonicalFullBackupKey(filepath.Join(src, rel))]
+		preserve := !d.IsDir() && (s.Mode() == BackupModeMicro || d.Type()&fs.ModeType != 0) &&
+			(srcEntry == nil || srcEntry.PreserveMoved || (srcEntry.Baseline.Existed && !validTransferSHA(srcEntry.Baseline.SHA)))
+		if srcEntry != nil {
+			srcEntry.PreserveMoved = false
+		} // the content is no longer at src
+		snap, err := inspectCurrentHostSnap(abortCh, curPath, "", maxPostRefreshHashSize)
+		if err != nil {
+			return nil
+		}
 		k := canonicalFullBackupKey(curPath)
-		if existing, ok := s.state.Entries[k]; ok {
-			if snap, sErr := inspectCurrentHostSnap(abortCh, curPath, "", maxPostRefreshHashSize); sErr == nil {
-				existing.LastKnown = snap
-				existing.Touched = true
-			}
-			return nil
+		e := s.state.Entries[k]
+		if e == nil {
+			e = &fullBackupEntry{Key: k, HostPath: curPath, VirtPath: filepath.ToSlash(curPath), Baseline: fullFileSnap{IsDir: d.IsDir()}}
+			s.state.Entries[k] = e
 		}
-		snap, sErr := inspectCurrentHostSnap(abortCh, curPath, "", maxPostRefreshHashSize)
-		if sErr != nil {
-			return nil
-		}
-		s.state.Entries[k] = &fullBackupEntry{
-			Key:       k,
-			HostPath:  curPath,
-			VirtPath:  filepath.ToSlash(curPath),
-			Baseline:  fullFileSnap{Existed: false, IsDir: d.IsDir()},
-			LastKnown: snap,
-			Touched:   true,
-		}
+		e.PreserveMoved, e.LastKnown, e.Touched = preserve, snap, true
 		return nil
 	})
 }
@@ -699,6 +707,8 @@ func (s *fullBackupSession) ApplyMutation(abortCh <-chan struct{}, action string
 	if s == nil {
 		return mutate()
 	}
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
 	type resolvedItem struct {
 		host string
 		virt string
@@ -730,14 +740,16 @@ func (s *fullBackupSession) ApplyMutation(abortCh <-chan struct{}, action string
 	mutErr := mutate()
 
 	s.mu.Lock()
-	for idx, item := range resolved {
-		registerChildren := action == "fs.move" && idx == 1
-		s.refreshTrackedSubtreeLocked(abortCh, item.host, registerChildren)
+	if mutErr == nil && action == "fs.move" && len(resolved) == 2 {
+		s.recordMovedTargetsLocked(abortCh, resolved[0].host, resolved[1].host)
+	}
+	for _, item := range resolved {
+		s.refreshTrackedSubtreeLocked(abortCh, item.host)
 		// 同时刷新会话内顺带创建的缺失父目录当前状态
 		for cur := filepath.Dir(item.host); cur != "" && filepath.Dir(cur) != cur; cur = filepath.Dir(cur) {
 			k := canonicalFullBackupKey(cur)
 			e, ok := s.state.Entries[k]
-			if !ok || e.Baseline.Existed {
+			if !ok || (e.Baseline.Existed && e.Baseline.IsDir) {
 				break
 			}
 			if snap, sErr := inspectCurrentHostSnap(abortCh, cur, "", 0); sErr == nil {
@@ -813,7 +825,7 @@ func (s *fullBackupSession) AfterSingleHostTarget(abortCh <-chan struct{}, hostT
 	for cur := filepath.Dir(resolved); cur != "" && filepath.Dir(cur) != cur; cur = filepath.Dir(cur) {
 		k := canonicalFullBackupKey(cur)
 		e, ok := s.state.Entries[k]
-		if !ok || e.Baseline.Existed {
+		if !ok || (e.Baseline.Existed && e.Baseline.IsDir) {
 			break
 		}
 		if snap, sErr := inspectCurrentHostSnap(abortCh, cur, "", 0); sErr == nil {
@@ -829,16 +841,25 @@ func (s *fullBackupSession) AfterSingleHostTarget(abortCh <-chan struct{}, hostT
 	}
 }
 
-func (s *fullBackupSession) FinishBatchOp(changedCount int) {
-	if s == nil {
-		return
-	}
+func (s *fullBackupSession) finishArchive(changedCount int, pending *archiveIntent) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if pending != nil {
+		if err := applyArchiveIntent(&s.state, *pending); err != nil {
+			return err
+		}
+	}
 	if changedCount > 0 {
 		s.state.OpCount++
 	}
-	_ = s.persistLocked()
-	s.mu.Unlock()
+	if err := s.persistLocked(); err != nil && s.Mode() == BackupModeDeepTx {
+		return fmt.Errorf("归档部分或全部已落盘，但保存恢复索引失败；保留了写前日志：%w", err)
+	}
+	if s.Mode() == BackupModeDeepTx {
+		// If removal fails, ArchiveSeq makes replay of this checkpoint harmless.
+		_ = os.Remove(filepath.Join(s.dir, archiveWALName))
+	}
+	return nil
 }
 
 // HandleBackupTx 处理 AI 发起的 backup_tx 预声明事务与备份池状态查询。
@@ -942,8 +963,12 @@ func (s *fullBackupSession) HandleBackupTx(abortCh <-chan struct{}, req BackupTx
 
 	_, diskFreeAfter := s.queryDiskSpace()
 	totalProt := s.countProtectedFilesLocked()
-	msg := fmt.Sprintf("事务 %s 基线已锁定：新增保护 %d 项，复用已有初版 %d 项（当前会话累计保护 %d 个文件，占用 %s）。现在可安全执行修改或远程命令。",
+	complete := !st.incomplete && st.skippedFiles == 0
+	msg := fmt.Sprintf("事务 %s：新增保护 %d 项，复用已有初版 %d 项（当前会话累计保护 %d 个文件，占用 %s）。仅保护已登记路径；Shell 新建的未声明路径与策略过滤目录不在本次保护范围。",
 		txID, st.newlyProtected, st.alreadyProtected, totalProt, FormatBytes(s.state.BackupBytes))
+	if !complete {
+		msg += " 本次准备不完整，请核对 warnings 与 skipped_files，缩小路径范围或明确声明待改文件。"
+	}
 	if s.Mode() == BackupModeMicro && st.skippedFiles > 0 {
 		msg += fmt.Sprintf("（微量备份已按策略自动跳过 %d 个 >2MiB 或超额文件）", st.skippedFiles)
 	}
@@ -961,6 +986,8 @@ func (s *fullBackupSession) HandleBackupTx(abortCh <-chan struct{}, req BackupTx
 		TotalProtectedFiles:   totalProt,
 		BackupBytes:           s.state.BackupBytes,
 		DiskFreeBytes:         diskFreeAfter,
+		Complete:              &complete,
+		FilteredDirs:          st.filteredDirs,
 		Warnings:              st.warnings,
 		RecentTransactions:    tailTransactions(s.state.Transactions, 5),
 		Message:               msg,
@@ -1092,6 +1119,48 @@ func snapsContentMatch(cur, expected fullFileSnap) bool {
 	return cur.Modified.Equal(expected.Modified)
 }
 
+func checkFullRollbackTarget(e *fullBackupEntry, expected fullFileSnap) error {
+	cur, err := inspectCurrentHostSnap(nil, e.HostPath, "", -1)
+	if err != nil {
+		return fmt.Errorf("恢复前无法复核 %q：%w", e.VirtPath, err)
+	}
+	if expected.SHA != "" {
+		pathInfo, statErr := os.Lstat(e.HostPath)
+		if statErr != nil || pathInfo.Mode()&os.ModeSymlink != 0 || !pathInfo.Mode().IsRegular() {
+			return fmt.Errorf("恢复期间目标 %q 已变化，已停止后续恢复", e.VirtPath)
+		}
+		f, openErr := os.Open(e.HostPath)
+		if openErr != nil {
+			return fmt.Errorf("恢复期间无法复核 %q：%w", e.VirtPath, openErr)
+		}
+		opened, statErr := f.Stat()
+		if statErr != nil || !os.SameFile(pathInfo, opened) {
+			_ = f.Close()
+			return fmt.Errorf("恢复期间目标 %q 已被替换，已停止后续恢复", e.VirtPath)
+		}
+		h := sha256.New()
+		_, hashErr := io.Copy(h, f)
+		after, afterErr := f.Stat()
+		closeErr := f.Close()
+		pathAfter, pathErr := os.Lstat(e.HostPath)
+		if err := errors.Join(hashErr, afterErr, closeErr, pathErr); err != nil ||
+			!os.SameFile(opened, after) || !os.SameFile(opened, pathAfter) ||
+			opened.Size() != after.Size() || !opened.ModTime().Equal(after.ModTime()) ||
+			opened.Size() != pathAfter.Size() || !opened.ModTime().Equal(pathAfter.ModTime()) {
+			return fmt.Errorf("恢复期间目标 %q 已变化，已停止后续恢复", e.VirtPath)
+		}
+		cur.Size = after.Size()
+		cur.Modified = after.ModTime().UTC()
+		cur.SHA = hex.EncodeToString(h.Sum(nil))
+	}
+	// Restoring a child can change the parent directory's modification time.
+	if cur.Existed != expected.Existed || (cur.Existed && (cur.Mode != expected.Mode ||
+		(!cur.IsDir && (cur.Size != expected.Size || !cur.Modified.Equal(expected.Modified) || cur.SHA != expected.SHA)))) {
+		return fmt.Errorf("恢复期间目标 %q 已变化，已停止后续恢复", e.VirtPath)
+	}
+	return nil
+}
+
 // restoreFullBackupSession 执行全盘深度备份（deep_tx）或微量备份（micro）的原子还原。
 // 当 force=false 时严格核验会话结束后是否有外部第三方二次修改；当 force=true 时强制覆盖恢复至会话前初版原件。
 func restoreFullBackupSession(workDir, id string, force bool) error {
@@ -1102,8 +1171,7 @@ func restoreFullBackupSession(workDir, id string, force bool) error {
 	if _, err := os.Lstat(filepath.Join(sessionDir, "restored.json")); err == nil {
 		return nil
 	}
-	statePath := filepath.Join(sessionDir, "full_state.json")
-	st, err := readRollbackJSON[fullBackupPersistedState](statePath)
+	st, err := readFullBackupState(sessionDir)
 	if err != nil {
 		return fmt.Errorf("读取全盘备份状态索引失败：%w", err)
 	}
@@ -1120,6 +1188,7 @@ func restoreFullBackupSession(workDir, id string, force bool) error {
 	// 第一阶段：全量预检（校验原件 SHA-256 完好性 + 会话后外部修改冲突检测，预检不过绝不改动磁盘一字节）
 	curSnaps := make(map[string]fullFileSnap, len(entries))
 	verifiedDigests := make(map[string]bool)
+	var retained []string
 
 	for _, e := range entries {
 		cur, sErr := inspectCurrentHostSnap(nil, e.HostPath, "", maxPostRefreshHashSize)
@@ -1136,6 +1205,10 @@ func restoreFullBackupSession(workDir, id string, force bool) error {
 			}
 		}
 		curSnaps[e.Key] = cur
+		if e.PreserveMoved && cur.Existed {
+			retained = append(retained, e.VirtPath)
+			continue
+		}
 
 		if e.Baseline.Existed && !e.Baseline.IsDir {
 			if !validTransferSHA(e.Baseline.SHA) {
@@ -1150,7 +1223,8 @@ func restoreFullBackupSession(workDir, id string, force bool) error {
 		}
 
 		if !force {
-			if snapsContentMatch(cur, e.Baseline) || snapsContentMatch(cur, e.LastKnown) {
+			if snapsContentMatch(cur, e.Baseline) || snapsContentMatch(cur, e.LastKnown) ||
+				(!cur.Existed && e.Baseline.Existed && e.LastKnown.Existed && e.Baseline.IsDir != e.LastKnown.IsDir) {
 				continue
 			}
 			return fmt.Errorf("文件或目录 %q 在协助会话结束后已被外部二次修改，为防冲掉你的最新本地改动已停止自动恢复（原件仍安全保存在 %s；如确认强行回退初版可在恢复菜单输入 FORCE）", e.VirtPath, originalsDir)
@@ -1163,15 +1237,35 @@ func restoreFullBackupSession(workDir, id string, force bool) error {
 	var filesToRestore []*fullBackupEntry
 	var newFilesToRemove []*fullBackupEntry
 	var newDirsToRemove []*fullBackupEntry
+	var typeConflictDirs []*fullBackupEntry
+	blockedAncestors := make(map[string]bool)
+	for _, e := range entries {
+		if !e.PreserveMoved || !curSnaps[e.Key].Existed {
+			continue
+		}
+		for p := filepath.Dir(e.HostPath); p != filepath.Dir(p); p = filepath.Dir(p) {
+			blockedAncestors[canonicalFullBackupKey(p)] = true
+		}
+	}
 
 	for _, e := range entries {
 		cur := curSnaps[e.Key]
+		if e.PreserveMoved && cur.Existed {
+			continue
+		}
 		if e.Baseline.Existed {
 			if e.Baseline.IsDir {
 				dirsToCreate = append(dirsToCreate, e)
 			} else {
 				if !force && snapsContentMatch(cur, e.Baseline) && cur.Mode.Perm() == e.Baseline.Mode.Perm() && cur.Modified.Equal(e.Baseline.Modified) {
 					continue
+				}
+				if cur.IsDir {
+					if blockedAncestors[e.Key] {
+						retained = append(retained, e.VirtPath)
+						continue
+					}
+					typeConflictDirs = append(typeConflictDirs, e)
 				}
 				filesToRestore = append(filesToRestore, e)
 			}
@@ -1187,11 +1281,62 @@ func restoreFullBackupSession(workDir, id string, force bool) error {
 		}
 	}
 
+	archiveCurrent := func(e *fullBackupEntry) error {
+		if err := archiveRollbackReplacement(replacedDir, curSnaps[e.Key].SHA, func() (*os.File, error) {
+			return os.Open(e.HostPath)
+		}); err != nil {
+			return fmt.Errorf("保留当前文件 %q 失败，未继续恢复：%w", e.VirtPath, err)
+		}
+		return nil
+	}
 	for _, e := range newFilesToRemove {
-		if err := os.MkdirAll(replacedDir, 0700); err == nil {
-			if f, oErr := os.Open(e.HostPath); oErr == nil {
-				_, _ = saveRollbackContents(f, replacedDir)
-				_ = f.Close()
+		if err := archiveCurrent(e); err != nil {
+			return err
+		}
+	}
+	for _, e := range dirsToCreate {
+		if cur := curSnaps[e.Key]; cur.Existed && !cur.IsDir {
+			if err := archiveCurrent(e); err != nil {
+				return err
+			}
+		}
+	}
+	// Type-conflict folders need their known new descendants removed first.
+	// Unknown children are never deleted; the subsequent non-recursive remove reports that conflict.
+	isTypeConflictChild := func(e *fullBackupEntry) bool {
+		for _, dir := range typeConflictDirs {
+			if containsRollbackPath(dir.HostPath, e.HostPath) {
+				return true
+			}
+		}
+		return false
+	}
+	removeNode := func(e *fullBackupEntry) error {
+		if err := checkFullRollbackTarget(e, curSnaps[e.Key]); err != nil {
+			return err
+		}
+		if runtime.GOOS == "windows" && !curSnaps[e.Key].IsDir && curSnaps[e.Key].Mode.Perm()&0200 == 0 {
+			mode := curSnaps[e.Key].Mode.Perm()
+			if err := os.Chmod(e.HostPath, 0600); err != nil {
+				return err
+			}
+			if err := os.Remove(e.HostPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return errors.Join(err, os.Chmod(e.HostPath, mode))
+			}
+			return nil
+		}
+		if err := os.Remove(e.HostPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	slices.SortFunc(newDirsToRemove, func(a, b *fullBackupEntry) int { return len(b.HostPath) - len(a.HostPath) })
+	for _, items := range [][]*fullBackupEntry{newFilesToRemove, newDirsToRemove} {
+		for _, e := range items {
+			if isTypeConflictChild(e) {
+				if err := removeNode(e); err != nil {
+					return fmt.Errorf("清理类型转换的子项 %q 失败：%w", e.VirtPath, err)
+				}
 			}
 		}
 	}
@@ -1203,12 +1348,13 @@ func restoreFullBackupSession(workDir, id string, force bool) error {
 	for _, e := range dirsToCreate {
 		cur := curSnaps[e.Key]
 		if cur.Existed && !cur.IsDir {
-			if runtime.GOOS == "windows" {
-				_ = os.Chmod(e.HostPath, 0600)
-			}
-			if err := os.Remove(e.HostPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if err := removeNode(e); err != nil {
 				return fmt.Errorf("移除同名冲突文件 %s 失败：%w", e.VirtPath, err)
 			}
+			cur = fullFileSnap{}
+		}
+		if err := checkFullRollbackTarget(e, cur); err != nil {
+			return err
 		}
 		perm := e.Baseline.Mode.Perm()
 		if perm == 0 {
@@ -1221,33 +1367,44 @@ func restoreFullBackupSession(workDir, id string, force bool) error {
 
 	// 3. 原子写回所有原本存在的普通文件（同目录临时文件落盘 + SHA-256 复核 + 原子替换）
 	for _, e := range filesToRestore {
-		cur := curSnaps[e.Key]
-		if cur.Existed && cur.IsDir {
-			if err := os.Remove(e.HostPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return fmt.Errorf("目标 %s 当前为非空目录，无法覆盖恢复为原文件：%w", e.VirtPath, err)
+		if err := writeFullBackupOriginalHostFile(e, originalsDir, func() error {
+			cur := curSnaps[e.Key]
+			if err := checkFullRollbackTarget(e, cur); err != nil {
+				return err
 			}
-		}
-		if err := writeFullBackupOriginalHostFile(e, originalsDir); err != nil {
+			if cur.Existed && cur.IsDir {
+				return os.Remove(e.HostPath)
+			}
+			return nil
+		}); err != nil {
 			return fmt.Errorf("恢复原文件 %s 失败：%w", e.VirtPath, err)
 		}
 	}
 
 	// 4. 移除会话期间新建的普通文件
 	for _, e := range newFilesToRemove {
-		if runtime.GOOS == "windows" {
-			_ = os.Chmod(e.HostPath, 0600)
+		if isTypeConflictChild(e) {
+			continue
 		}
-		if err := os.Remove(e.HostPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := removeNode(e); err != nil {
 			return fmt.Errorf("清理会话新建文件 %s 失败：%w", e.VirtPath, err)
 		}
 	}
 
-	// 5. 自底向上非递归移除会话期间新建的空目录（若目录内含有未纳入备份的文件则安全保留，绝不盲目递归误删）
-	slices.SortFunc(newDirsToRemove, func(a, b *fullBackupEntry) int {
-		return len(b.HostPath) - len(a.HostPath)
-	})
+	// 5. 新建目录只允许非递归清理；留有未知文件的目录不碰。
 	for _, e := range newDirsToRemove {
-		_ = os.Remove(e.HostPath)
+		if isTypeConflictChild(e) || blockedAncestors[e.Key] {
+			continue
+		}
+		if err := checkFullRollbackTarget(e, curSnaps[e.Key]); err != nil {
+			return err
+		}
+		if err := os.Remove(e.HostPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			children, readErr := os.ReadDir(e.HostPath)
+			if readErr != nil || len(children) == 0 {
+				return fmt.Errorf("清理会话新建目录 %s 失败：%w", e.VirtPath, err)
+			}
+		}
 	}
 
 	// 6. 自底向上恢复原目录时间戳
@@ -1258,10 +1415,19 @@ func restoreFullBackupSession(workDir, id string, force bool) error {
 		}
 	}
 
+	if len(retained) != 0 {
+		slices.Sort(retained)
+		more := ""
+		if len(retained) > 8 {
+			more = fmt.Sprintf(" 等共 %d 项", len(retained))
+			retained = retained[:8]
+		}
+		return fmt.Errorf("部分恢复：未留底的移动内容或其上级路径已保留，未标记为全部恢复：%s%s", strings.Join(retained, "、"), more)
+	}
 	return writeRollbackJSON(filepath.Join(sessionDir, "restored.json"), time.Now().UTC())
 }
 
-func writeFullBackupOriginalHostFile(e *fullBackupEntry, originalsDir string) error {
+func writeFullBackupOriginalHostFile(e *fullBackupEntry, originalsDir string, beforePublish func() error) error {
 	parentDir := filepath.Dir(e.HostPath)
 	if err := os.MkdirAll(parentDir, 0755); err != nil {
 		return err
@@ -1302,10 +1468,22 @@ func writeFullBackupOriginalHostFile(e *fullBackupEntry, originalsDir string) er
 	}
 	_ = os.Chmod(tmpName, perm)
 
+	if err := beforePublish(); err != nil {
+		return err
+	}
+	var restoreMode func() error
 	if runtime.GOOS == "windows" {
-		_ = os.Chmod(e.HostPath, 0600)
+		if previous, err := os.Lstat(e.HostPath); err == nil && previous.Mode().Perm()&0200 == 0 {
+			if err := os.Chmod(e.HostPath, 0600); err != nil {
+				return err
+			}
+			restoreMode = func() error { return os.Chmod(e.HostPath, previous.Mode().Perm()) }
+		}
 	}
 	if err := publishRollbackFile(tmpName, e.HostPath); err != nil {
+		if restoreMode != nil {
+			return errors.Join(err, restoreMode())
+		}
 		return err
 	}
 	if !e.Baseline.Modified.IsZero() {

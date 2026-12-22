@@ -5,7 +5,7 @@ set "HERE=%~dp0"
 set "TARGET=%~dp0assist-local"
 echo.
 echo ╭──────────────────────────────────────────────────────────╮
-echo │  终端远程协助 v0.7.0 · 一键彻底清理卸载工具              │
+echo │  终端远程协助 v0.9.0 · 一键彻底清理卸载工具              │
 echo ╰──────────────────────────────────────────────────────────╯
 echo.
 if not exist "%TARGET%" goto no_target
@@ -24,9 +24,16 @@ if /i "%KEEP_LOG%"=="N" goto skip_log
 if /i "%KEEP_LOG%"=="NO" goto skip_log
 if not exist "%TARGET%\logs\audit-*.log" goto skip_log
 copy /y "%TARGET%\logs\audit-*.log" "%HERE%" >nul 2>&1
+if errorlevel 1 goto log_copy_failed
 setlocal EnableDelayedExpansion
 echo   [✓ 已备份] 操作审计日志已复制到：!HERE!
 endlocal
+goto skip_log
+:log_copy_failed
+echo   [! 警告] 日志未完整备份。继续会删除运行目录内的日志。
+choice /C NY /N /M "  继续清理？[N/Y]: "
+if not errorlevel 2 goto cancelled
+if errorlevel 3 goto cancelled
 :skip_log
 echo   [• 清理中] 正在停止本目录关联的后台服务与辅助进程...
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$raw=$env:TARGET; if(-not $raw){exit 0}; try{$full=[IO.Path]::GetFullPath($raw)}catch{$full=$raw}; $rp=Resolve-Path -LiteralPath $full -ErrorAction SilentlyContinue; if($rp){$full=$rp.Path}; $t=$full.TrimEnd('\') + '\'; if($t.Length -le 3){exit 0}; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and ( ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($t, [StringComparison]::OrdinalIgnoreCase)) -or ($_.Name -in @('powershell.exe','pwsh.exe','curl.exe') -and $_.CommandLine -and $_.CommandLine.IndexOf($t, [StringComparison]::OrdinalIgnoreCase) -ge 0) ) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"

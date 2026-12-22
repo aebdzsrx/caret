@@ -1312,16 +1312,25 @@ func (a *AIServer) executeUnifiedTool(
 	case "edit_file":
 		mutating = true
 		clearHTTPWriteDeadline(w)
-		var in EditRequest
+		var in struct {
+			Path           string  `json:"path"`
+			Target         string  `json:"target"`
+			Replacement    *string `json:"replacement"`
+			ReplaceAll     bool    `json:"replace_all"`
+			ExpectUnique   *bool   `json:"expect_unique"`
+			ExpectedSHA256 string  `json:"expected_sha256"`
+		}
 		if err = decodeStrictToolArgs(toolName, rawArgs, &in); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(in.Path) == "" || in.Target == "" {
-			return nil, &toolParamError{msg: "必须提供 path 与非空 target"}
+		if strings.TrimSpace(in.Path) == "" || in.Target == "" || in.Replacement == nil {
+			return nil, &toolParamError{msg: `必须提供 path、非空 target 和显式 replacement（删除目标文本请传 "replacement":""）`}
 		}
-		target = in.Path
+		q := EditRequest{Path: in.Path, Target: in.Target, Replacement: *in.Replacement,
+			ReplaceAll: in.ReplaceAll, ExpectUnique: in.ExpectUnique == nil || *in.ExpectUnique, ExpectedSHA256: in.ExpectedSHA256}
+		target = q.Path
 		var out EditReply
-		if err = callMutatingOnce(ctx, a.ref, "fs.edit", in, &out, 60*time.Second, nil); err != nil {
+		if err = callMutatingOnce(ctx, a.ref, "fs.edit", q, &out, 60*time.Second, nil); err != nil {
 			return nil, err
 		}
 		return out, nil

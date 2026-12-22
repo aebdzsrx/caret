@@ -1,4 +1,4 @@
-# 终端远程协助 v0.7.0 · AI 操控、事务备份与中继部署速查卡（直接喂给 AI Agent 阅读）
+# 终端远程协助 v0.9.0 · AI 操控、事务备份与中继部署速查卡（直接喂给 AI Agent 阅读）
 
 > **给人类用户**：无需手抄端口或 Token！把本文件直接丢给本地 AI Agent（或在 Windows 下运行一次 `.\AI接入\attach-ai.ps1` 注册永久 MCP），AI 即可通过 `--ai` 或 `--mcp-stdio` 自动发现当前会话，按三档备份策略协同保护远端数据，并在后续接入自建中继服务器时直接定位源码单点入口。
 
@@ -6,7 +6,7 @@
 
 ## 1. AI 零配置接管优先级（免手抄端口与 Token）
 
-你正在操控本机（A 端）运行的 **「终端远程协助 v0.7.0」**。每当 A↔B 接通且 B 端人工批准授权后，A 端自动在 `127.0.0.1:<随机端口>` 启动网关并以 `0600` 权限写入 `./assist-local/ai-session.json`（退出即删）。请按以下最优路径接入：
+你正在操控本机（A 端）运行的 **「终端远程协助 v0.9.0」**。每当 A↔B 接通且 B 端人工批准授权后，A 端自动在 `127.0.0.1:<随机端口>` 启动网关并以 `0600` 权限写入 `./assist-local/ai-session.json`（退出即删）。请按以下最优路径接入：
 
 1. **【路径 A · 本地 Shell Agent 首选】`--ai` 免令牌 CLI 直通车**（自动读取探活 `ai-session.json`，脚本静默无 `pause`，纯 JSON 输出）：
    - Windows：`.\assist-windows.bat --ai` ｜ Linux：`./assist-linux.sh --ai`（或直接调用二进制 `remote-assist --workdir ./assist-local --ai`）
@@ -54,7 +54,7 @@
 | `sysinfo` | `POST /v1/sysinfo` | `--ai sysinfo` | `{}` | `{os, arch, distro, hostname, cpus, scope, sandbox_mode, backup_mode, backup_protected_files, backup_bytes, exec_allowed, default_dir, drives, disk_free_bytes, cpu_usage_pct}` | 实时刷新硬件体征、磁盘余量与当前会话已保护文件统计 |
 | `backup_tx` | `POST /v1/backup/tx` | `--ai tx [status\|<paths...> --note "..."]` | `{action?: "prepare"\|"status", paths?: ["..."], note?: "..."}` | `{ok, action, backup_mode, session_id, tx_id, newly_protected_files, already_protected_files, skipped_files, total_protected_files, backup_bytes, message}` | **AI 事务留底核心**：改文件命令或批量改造前传 `paths` 预锁初版基线（目录预扫自动跳过 `.git`/`node_modules`） |
 | `list_files` | `POST /v1/files/list` | `--ai ls [path] [off] [lim]` | `{path?: ".", offset?: 0, limit?: 100}` | `{path, scope, total, offset, has_more, items:[{name, path, kind, size, mod_time}]}` | `limit` `1~500`；自动隐藏 B 端 `assist-local`；优先复用 `items[].path` |
-| `read_lines` | `POST /v1/files/read_lines` | `--ai read <path> [s] [e]` | `{path*, start_line?: 1, end_line?: 200}` | `{path, start_line, end_line, total_lines, has_more, content, sha256}` | **读文本首选**（1-based 闭区间，跨度 `<=2000` 行）；`<=32 MiB` 返回 `sha256` |
+| `read_lines` | `POST /v1/files/read_lines` | `--ai read <path> [s] [e]` | `{path*, start_line?: 1, end_line?: 200}` | `{path, start_line, end_line, total_lines, total_lines_known, has_more, content, sha256}` | **读文本首选**（1-based 闭区间，跨度 `<=2000` 行）；`<=32 MiB` 返回 `sha256` |
 | `read_file` | `POST /v1/files/read` | `--ai read <bin_path>` | `{path*, offset?: 0, length?: 262144}` | `{path, offset, next_offset, size, done, is_binary, text \| b64}` | 适合大日志按字节偏移读或二进制读取；单次 `<=2 MiB`，续读用 `next_offset` |
 | `search_files` | `POST /v1/files/search` | `--ai grep <query> [path]` | `{query*, path?: ".", is_regex?: false, case_sensitive?: false, max_results?: 100}` | `{matches:[{path, line, text}], truncated, scanned_files}` | 上限 `500` 条；跳过 `>8 MiB` 文件、子级 `.git` 与 `assist-local` |
 | `edit_file` | `POST /v1/files/edit` | `--ai edit <p> <旧> <新> [--all]` | `{path*, target*, replacement*, replace_all?: false, expect_unique?: true, expected_sha256?}` | `{replaced, total_matches, sha256}` | **改已有文件首选**（支持 `<=64 MiB` 文件，`target <=1 MiB`）；`--ai edit` 自动带 `sha256` 乐观锁 |
@@ -104,3 +104,10 @@
    - URL 严禁带 `?query` 或 `#fragment`；客户端**无 `--relay-token` Flag**，鉴权令牌通过环境变量 `ASSIST_RELAY_TOKEN`（或固化 `BuiltinDefaultRelayToken`）传入。
    - Windows PowerShell：`$env:ASSIST_RELAY_URL="https://relay.example.com"; $env:ASSIST_RELAY_TOKEN="<SECRET>"; .\assist-windows.bat`
    - Linux：`ASSIST_RELAY_URL="https://relay.example.com" ASSIST_RELAY_TOKEN="<SECRET>" ./assist-linux.sh`
+
+
+### v0.9.0 错误处理约定
+
+- `backup_tx` 准备返回 `complete`、`filtered_dirs`（有过滤时）和 `warnings`。`complete` 仅代表纳入扫描的路径已处理；需要改过滤目录时显式声明它，Shell 会新建的路径也要提前显式声明。`deep_tx` 的 `exec_command.backup_paths` 遇到不完整会在执行前拒绝；成功执行的结果通过 `backup` 返回准备信息。
+- `deep_tx` 只有查得到备份盘余量时才执行 128 MiB 预检。查不到不会一刀切禁止使用；实际原件备份失败仍然拒绝修改。
+- `read_lines` 的 `total_lines` 仅在 `total_lines_known=true` 时准确。`--ai edit` 无法取得全文件 SHA-256 时不会修改远端。

@@ -871,7 +871,9 @@ func (w deadlineWSWriter) Write(p []byte) (int, error) {
 }
 
 func bridgePair(a *ws.Conn, aReader *streamReader, b *ws.Conn, bReader *streamReader, maxRoomMbps float64, maxRoomBytes int64, cancelCh <-chan struct{}) (int64, int64, string) {
-	guard := newTrafficGuard(maxRoomMbps, maxRoomBytes, cancelCh)
+	waitCtx, stopWait := context.WithCancel(context.Background())
+	defer stopWait()
+	guard := newTrafficGuard(maxRoomMbps, maxRoomBytes, waitCtx.Done())
 	type dirResult struct {
 		bytes int64
 		err   error
@@ -897,8 +899,10 @@ func bridgePair(a *ws.Conn, aReader *streamReader, b *ws.Conn, bReader *streamRe
 	case resBA = <-chBA:
 		gotBA = true
 		firstErr = resBA.err
+	case <-cancelCh:
 	}
 
+	stopWait()
 	aReader.Close()
 	bReader.Close()
 	_ = a.Close()

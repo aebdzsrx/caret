@@ -416,7 +416,7 @@ func buildMCPToolCatalogForMode(execAllowed bool) []mcpToolDef {
 		},
 		{
 			Name:        "read_lines",
-			Description: "按行号区间（1-based 闭区间）读取远端 UTF-8 文本文件，并返回总行数与 <=32 MiB 文件的全文件 SHA-256（供 edit_file 乐观锁校验）。",
+			Description: "按行号区间（1-based 闭区间）读取远端 UTF-8 文本文件，并返回总行数（仅 total_lines_known=true 时有效）与 <=32 MiB 文件的全文件 SHA-256（供 edit_file 乐观锁校验）。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -470,7 +470,7 @@ func buildMCPToolCatalogForMode(execAllowed bool) []mcpToolDef {
 					"target":          map[string]any{"type": "string", "description": "待匹配的原始文本片段（非空，<= 1 MiB）"},
 					"replacement":     map[string]any{"type": "string", "description": "替换后的新文本片段"},
 					"replace_all":     map[string]any{"type": "boolean", "description": "是否替换所有匹配项（默认 false）"},
-					"expect_unique":   map[string]any{"type": "boolean", "description": "当 replace_all=false 时，若匹配多于 1 处则拒绝修改"},
+					"expect_unique":   map[string]any{"type": "boolean", "description": "默认 true；当 replace_all=false 时，若匹配多于 1 处则拒绝修改"},
 					"expected_sha256": map[string]any{"type": "string", "description": "期望的修改前全文件 SHA-256（先调 read_lines 获取，不匹配则拒绝覆盖）"},
 				},
 				"required":             []string{"path", "target", "replacement"},

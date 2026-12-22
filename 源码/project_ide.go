@@ -772,7 +772,7 @@ func reopenLocalFileEditor(ctx context.Context, workDir, localFile string, curre
 		return current, false, nil
 	}
 	if err := launchLocalEditorOption(current, localFile); err == nil {
-		uiLine(style(cGreen, "✓ 已重新唤起「"+sanitizeSingleLine(current.Label)+"」打开文件: "+sanitizeSingleLine(localFile)))
+		uiLine(style(cGreen, "✓ 已请求重新启动「"+sanitizeSingleLine(current.Label)+"」打开文件: "+sanitizeSingleLine(localFile)))
 		return current, true, nil
 	} else {
 		uiLine(style(cRed, fmt.Sprintf("✗ 重新打开「%s」失败：%s", sanitizeSingleLine(current.Label), sanitizeSingleLine(err.Error()))))
@@ -800,8 +800,8 @@ func selectAndOpenLocalFileEditorWith(
 				return defOpt, false, nil
 			}
 			if err := launcher(defOpt, localFile); err == nil {
-				uiLine(style(cGreen, fmt.Sprintf("✓ 已使用默认编辑器「%s」打开文件: %s", sanitizeSingleLine(defOpt.Label), sanitizeSingleLine(localFile))))
-				uiLine(style(cDim, "  （编辑期间输入 c 可随时切换编辑器或取消默认）"))
+				uiLine(style(cGreen, fmt.Sprintf("✓ 已请求默认编辑器「%s」打开文件: %s", sanitizeSingleLine(defOpt.Label), sanitizeSingleLine(localFile))))
+				uiLine(style(cDim, "  （如未弹窗可按 [o] 重试或 [c] 切换；也可取消默认）"))
 				return defOpt, true, nil
 			} else {
 				uiLine(style(cRed, fmt.Sprintf("✗ 默认编辑器「%s」打开失败：%s", sanitizeSingleLine(defOpt.Label), sanitizeSingleLine(err.Error()))))
@@ -869,7 +869,7 @@ func selectAndOpenLocalFileEditorWith(
 				uiLine(style(cYellow, "请重新选择其他编辑器（Windows 可选记事本兜底，或选 0 手动打开）："))
 				break
 			}
-			uiLine(style(cGreen, fmt.Sprintf("✓ 已唤起「%s」打开文件: %s", sanitizeSingleLine(chosen.Label), sanitizeSingleLine(localFile))))
+			uiLine(style(cGreen, fmt.Sprintf("✓ 已请求启动「%s」打开文件: %s（未弹窗可按 [o] 重试或 [c] 切换）", sanitizeSingleLine(chosen.Label), sanitizeSingleLine(localFile))))
 			if err := maybeSaveDefaultEditorPref(ctx, workDir, chosen, &saved, promptFn); err != nil {
 				return chosen, true, err
 			}

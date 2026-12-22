@@ -347,6 +347,10 @@ func checkRollbackParents(root *os.Root, name string) error {
 }
 
 func scanRollbackNode(root *os.Root, name, originals string, nodes map[string]rollbackNode, abortCh <-chan struct{}) error {
+	return scanRollbackNodeDepth(root, name, originals, nodes, abortCh, true)
+}
+
+func scanRollbackNodeDepth(root *os.Root, name, originals string, nodes map[string]rollbackNode, abortCh <-chan struct{}, recursive bool) error {
 	select {
 	case <-abortCh:
 		return errTransferAborted
@@ -383,7 +387,11 @@ func scanRollbackNode(root *os.Root, name, originals string, nodes map[string]ro
 	}
 	node := rollbackNode{Mode: mode, Modified: info.ModTime().UTC(), Metadata: metadata}
 	if mode.IsDir() {
-		names, readErr := file.Readdirnames(-1)
+		var names []string
+		var readErr error
+		if recursive {
+			names, readErr = file.Readdirnames(-1)
+		}
 		closeErr := file.Close()
 		if err := errors.Join(readErr, closeErr); err != nil {
 			return err
@@ -529,7 +537,7 @@ func listRollbackSessions(workDir string) ([]rollbackSessionInfo, error) {
 		}
 		info.BackupMode = effectiveSessionBackupMode(info)
 		if info.BackupMode == BackupModeDeepTx || info.BackupMode == BackupModeMicro {
-			if st, sErr := readRollbackJSON[fullBackupPersistedState](filepath.Join(sessionDir, "full_state.json")); sErr == nil {
+			if st, sErr := readFullBackupState(sessionDir); sErr == nil {
 				info.OpCount = st.OpCount
 				info.BackupBytes = st.BackupBytes
 				info.ExecCount = len(st.ExecutedCommands)
@@ -589,8 +597,11 @@ func restoreRollbackSessionWithForce(workDir, id string, force bool) error {
 	if err = restoreRollbackRecords(root, dir); err != nil {
 		return fmt.Errorf("%w。原件保存在 %s", err, filepath.Join(dir, "originals"))
 	}
+	if err := writeRollbackJSON(filepath.Join(dir, "restored.json"), time.Now().UTC()); err != nil {
+		return err
+	}
 	_ = os.Remove(filepath.Join(dir, "restore-plan.json"))
-	return writeRollbackJSON(filepath.Join(dir, "restored.json"), time.Now().UTC())
+	return nil
 }
 
 type rollbackRecord struct {
@@ -698,14 +709,20 @@ func comparePartialRestoreState(got, expectedCurrent, desired map[string]rollbac
 	for name, node := range got {
 		curNode, inCur := expectedCurrent[rollbackNodeKey(expectedCurrent, name)]
 		desNode, inDes := desired[rollbackNodeKey(desired, name)]
-		if (inCur && matchesNode(node, curNode)) || (inDes && matchesNode(node, desNode)) {
+		// A retry can see a directory already created with staging permissions, before metadata was restored.
+		stagedDir := inDes && desNode.Mode.IsDir() && (!inCur || !curNode.Mode.IsDir()) && node.Mode.IsDir() &&
+			node.Metadata == "" && (node.Mode.Perm() == 0700 || runtime.GOOS == "windows" && node.Mode.Perm() == 0777)
+		if (inCur && matchesNode(node, curNode)) || (inDes && matchesNode(node, desNode)) || stagedDir {
 			continue
 		}
 		return fmt.Errorf("文件或目录 %q 已发生变化，恢复已停止", name)
 	}
-	for name := range desired {
+	for name, node := range desired {
 		if _, present := got[rollbackNodeKey(got, name)]; !present {
-			if _, existedBefore := expectedCurrent[rollbackNodeKey(expectedCurrent, name)]; existedBefore {
+			previous, existedBefore := expectedCurrent[rollbackNodeKey(expectedCurrent, name)]
+			// Type replacement must first remove the old node; loss of an unchanged
+			// file outside this transition is still treated as an external conflict.
+			if existedBefore && previous.Mode.IsDir() == node.Mode.IsDir() {
 				return fmt.Errorf("文件或目录 %q 已消失，恢复已停止", name)
 			}
 		}
@@ -759,6 +776,22 @@ func compareRollbackNodes(got, expected map[string]rollbackNode) error {
 	return nil
 }
 
+func checkFolderRollbackTarget(root *os.Root, name string, expected rollbackNode, exists bool) error {
+	if err := checkRollbackParents(root, name); err != nil {
+		return err
+	}
+	got := make(map[string]rollbackNode, 1)
+	if err := scanRollbackNodeDepth(root, name, "", got, nil, false); err != nil {
+		return fmt.Errorf("恢复前无法复核 %q：%w", name, err)
+	}
+	cur, present := got[name]
+	if present != exists || (present && (cur.Mode != expected.Mode || cur.SHA != expected.SHA ||
+		cur.Metadata != expected.Metadata || (!cur.Mode.IsDir() && !cur.Modified.Equal(expected.Modified)))) {
+		return fmt.Errorf("恢复期间目标 %q 已变化，已停止后续恢复", name)
+	}
+	return nil
+}
+
 func writeRollbackTree(root *os.Root, sessionDir string, targets []string, current, desired map[string]rollbackNode, originals string) error {
 	changed := make(map[string]rollbackNode)
 	verified := make(map[string]bool)
@@ -786,30 +819,53 @@ func writeRollbackTree(root *os.Root, sessionDir string, targets []string, curre
 	// 将即将移除的会话内新建普通文件归档留底至 replaced/，防止恢复中途因其他文件被占用而永久丢失会话产出。
 	replacedDir := filepath.Join(sessionDir, "replaced")
 	remove := make([]string, 0)
+	typeConflicts := make(map[string]bool)
 	for name, node := range current {
 		restored, exists := desired[rollbackNodeKey(desired, name)]
 		if !exists || node.Mode.IsDir() != restored.Mode.IsDir() {
 			if !node.Mode.IsDir() && node.SHA != "" {
-				if _, oErr := os.Lstat(filepath.Join(originals, node.SHA)); errors.Is(oErr, fs.ErrNotExist) {
-					if err := os.MkdirAll(replacedDir, 0700); err == nil {
-						if f, openErr := root.Open(filepath.FromSlash(name)); openErr == nil {
-							_, _ = saveRollbackContents(f, replacedDir)
-							_ = f.Close()
-						}
+				if verifyRollbackOriginal(originals, node.SHA) != nil {
+					if err := archiveRollbackReplacement(replacedDir, node.SHA, func() (*os.File, error) {
+						return root.Open(filepath.FromSlash(name))
+					}); err != nil {
+						return fmt.Errorf("保留当前文件 %q 失败，未继续恢复：%w", name, err)
 					}
 				}
 			}
 			remove = append(remove, name)
+			if exists {
+				typeConflicts[rollbackPathKey(name)] = true
+			}
 		}
+	}
+	removeBeforeRestore := func(name string) bool {
+		for p := name; p != "."; p = path.Dir(p) {
+			if typeConflicts[rollbackPathKey(p)] {
+				return true
+			}
+		}
+		return false
 	}
 
 	// 先恢复所有普通文件与目录（减少删完新建项后才在写回原件阶段失败的概率），对目录/文件类型冲突项先精准移除冲突路径。
+	removed := make(map[string]bool)
+	checkCurrent := func(name string) error {
+		expected, exists := current[rollbackNodeKey(current, name)]
+		return checkFolderRollbackTarget(root, name, expected, exists && !removed[rollbackPathKey(name)])
+	}
+	removeChecked := func(name string) error {
+		if err := checkCurrent(name); err != nil {
+			return err
+		}
+		return root.Remove(filepath.FromSlash(name))
+	}
 	slices.SortFunc(remove, func(a, b string) int { return len(b) - len(a) })
 	for _, name := range remove {
-		if _, conflictWithChanged := desired[rollbackNodeKey(desired, name)]; conflictWithChanged {
-			if err := root.Remove(filepath.FromSlash(name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if removeBeforeRestore(name) {
+			if err := removeChecked(name); err != nil {
 				return err
 			}
+			removed[rollbackPathKey(name)] = true
 		}
 	}
 
@@ -819,20 +875,25 @@ func writeRollbackTree(root *os.Root, sessionDir string, targets []string, curre
 		node := changed[name]
 		native := filepath.FromSlash(name)
 		if node.Mode.IsDir() {
-			if err := root.Mkdir(native, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
+			if err := checkCurrent(name); err != nil {
 				return err
 			}
-		} else if err := writeRollbackOriginal(root, native, node, originals); err != nil {
+			if _, exists := current[rollbackNodeKey(current, name)]; !exists || removed[rollbackPathKey(name)] {
+				if err := root.Mkdir(native, 0700); err != nil {
+					return err
+				}
+			}
+		} else if err := writeRollbackOriginal(root, native, node, originals, func() error { return checkCurrent(name) }); err != nil {
 			return err
 		}
 	}
 
 	// 原件全部安全写回后，再按自底向上顺序移除会话新增的多余文件与空目录。
 	for _, name := range remove {
-		if _, conflictWithChanged := desired[rollbackNodeKey(desired, name)]; conflictWithChanged {
+		if removeBeforeRestore(name) {
 			continue
 		}
-		if err := root.Remove(filepath.FromSlash(name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := removeChecked(name); err != nil {
 			return err
 		}
 	}
@@ -847,6 +908,28 @@ func writeRollbackTree(root *os.Root, sessionDir string, targets []string, curre
 		}
 	}
 	return nil
+}
+
+// archiveRollbackReplacement must succeed before a rollback removes the only known copy.
+func archiveRollbackReplacement(dir, expectedSHA string, open func() (*os.File, error)) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := open()
+	if err != nil {
+		return err
+	}
+	digest, saveErr := saveRollbackContents(f, dir)
+	if err = errors.Join(saveErr, f.Close()); err != nil {
+		return err
+	}
+	if expectedSHA != "" && !strings.EqualFold(digest, expectedSHA) {
+		return errors.New("留底期间文件已变化")
+	}
+	if err := verifyRollbackOriginal(dir, digest); err != nil {
+		return err
+	}
+	return errors.Join(syncRollbackDirectory(dir), syncRollbackDirectory(filepath.Dir(dir)))
 }
 
 func verifyRollbackOriginal(originals, digest string) error {
@@ -865,7 +948,7 @@ func verifyRollbackOriginal(originals, digest string) error {
 	return nil
 }
 
-func writeRollbackOriginal(root *os.Root, native string, node rollbackNode, originals string) error {
+func writeRollbackOriginal(root *os.Root, native string, node rollbackNode, originals string, beforePublish func() error) error {
 	source, err := os.Open(filepath.Join(originals, node.SHA))
 	if err != nil {
 		return err
@@ -892,9 +975,20 @@ func writeRollbackOriginal(root *os.Root, native string, node rollbackNode, orig
 	if err := setRollbackMetadata(root, tempName, node); err != nil {
 		return err
 	}
+	if err := beforePublish(); err != nil {
+		return err
+	}
 	// Windows 下若原目标带只读属性会导致 Rename 报 Access Denied，先解除目标只读位再原子替换。
 	if runtime.GOOS == "windows" {
-		_ = root.Chmod(native, 0600)
+		if previous, err := root.Lstat(native); err == nil && previous.Mode().Perm()&0200 == 0 {
+			if err := root.Chmod(native, 0600); err != nil {
+				return err
+			}
+			if err := root.Rename(tempName, native); err != nil {
+				return errors.Join(err, root.Chmod(native, previous.Mode().Perm()))
+			}
+			return nil
+		}
 	}
 	return root.Rename(tempName, native)
 }

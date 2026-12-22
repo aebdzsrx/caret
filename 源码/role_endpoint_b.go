@@ -258,6 +258,11 @@ func askEndpointScopeConsent(ctx context.Context, transport, workDir string) (*F
 			uiLine(style(cRed, "✗ 无法初始化全盘备份恢复点："+sanitizeSingleLine(err.Error())))
 			return nil, false, err
 		}
+		if mode == BackupModeDeepTx {
+			if total, _ := box.fullBackup.queryDiskSpace(); total == 0 {
+				uiLine(style(cYellow, "⚠ 无法查询备份盘余量，将跳过 128 MiB 空间预检；实际备份失败仍拒绝修改。建议在本地磁盘运行。"))
+			}
+		}
 		uiLine(style(cGreen, fmt.Sprintf("✓ 已启用「%s」并创建恢复点 %s", backupModeBadgeLabel(mode), box.fullBackup.ID())))
 
 	case 3:

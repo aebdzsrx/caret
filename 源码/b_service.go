@@ -876,15 +876,25 @@ func (e *EndpointController) handleRPC(sess *MuxSession, method string, body jso
 			e.logOp("cmd.exec", req.Command, "拒绝远程命令", denyErr)
 			return nil, denyErr
 		}
+		var prepared *BackupTxReply
 		if box.fullBackup != nil && len(req.BackupPaths) > 0 {
-			if _, prepErr := box.fullBackup.HandleBackupTx(box.abortDone(), BackupTxRequest{
+			rep, prepErr := box.fullBackup.HandleBackupTx(box.abortDone(), BackupTxRequest{
 				Action: "prepare",
 				Paths:  req.BackupPaths,
 				Note:   "cmd.exec: " + req.Command,
-			}, "cmd_exec"); prepErr != nil {
+			}, "cmd_exec")
+			if prepErr == nil && box.fullBackup.Mode() == BackupModeDeepTx && (rep.Complete == nil || !*rep.Complete) {
+				detail := rep.Message
+				if len(rep.Warnings) > 0 {
+					detail = rep.Warnings[0]
+				}
+				prepErr = fmt.Errorf("深度备份预声明不完整，命令未执行：%s", detail)
+			}
+			if prepErr != nil {
 				e.logOp("cmd.exec", req.Command, "写前事务备份预检拦截", prepErr)
 				return nil, prepErr
 			}
+			prepared = &rep
 		}
 		res, err := RunScopedCommand(e.ctx, box, req, func(chunk []byte) {
 			if sess != nil {
@@ -892,6 +902,7 @@ func (e *EndpointController) handleRPC(sess *MuxSession, method string, body jso
 			}
 		})
 		if box.fullBackup != nil {
+			res.Backup = prepared
 			box.fullBackup.AfterCommandExec(box.abortDone(), req.Command, res.WorkDir, res.ExitCode)
 		}
 		e.logOp("cmd.exec", req.Command, fmt.Sprintf("exit=%d dir=%s duration=%dms", res.ExitCode, res.WorkDir, res.DurationMs), err)

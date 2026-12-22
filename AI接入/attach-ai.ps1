@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 <#
-  attach-ai.ps1 —— 终端远程协助 v0.7.0 · 本机 AI / MCP 一键接入器（UTF-8 with BOM）
+  attach-ai.ps1 —— 终端远程协助 v0.9.0 · 本机 AI / MCP 一键接入器（UTF-8 with BOM）
 
   支持双模式：
     1) [推荐 · 默认] 永久免维护 stdio 桥接模式（无需粘贴端口与令牌！）：
@@ -236,7 +236,7 @@ function Test-McpHttpEndpoint($ep) {
     $init = Invoke-McpRpc -url $ep.Url -method "initialize" -params @{
         protocolVersion = "2025-03-26"
         capabilities    = @{}
-        clientInfo      = @{ name = "attach-ai"; version = "0.7.0" }
+        clientInfo      = @{ name = "attach-ai"; version = "0.9.0" }
     } -id 1
     if ($null -eq $init.result) { throw "initialize 无 result 返回" }
     Write-Ok "MCP 握手成功：$($init.result.serverInfo.name) v$($init.result.serverInfo.version)（协议 $($init.result.protocolVersion)）"
@@ -280,7 +280,7 @@ function Test-McpStdioBridge([string]$exePath, [string]$wDir) {
     $p = $null
     try {
         $p = [System.Diagnostics.Process]::Start($psi)
-        $p.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"attach-ai","version":"0.7.0"}}}')
+        $p.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"attach-ai","version":"0.9.0"}}}')
         $p.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}')
         $p.StandardInput.Close()
 
@@ -326,7 +326,7 @@ function Read-McpUrlInteractive {
 
 # ---------- 主流程 ----------
 Write-Host ""
-Write-Host "  终端远程协助 v0.7.0 · 本机 AI / MCP 接口接入器" -ForegroundColor Magenta
+Write-Host "  终端远程协助 v0.9.0 · 本机 AI / MCP 接口接入器" -ForegroundColor Magenta
 Write-Host "  仅在本机 127.0.0.1 回环 / 本地进程桥接通信，不向外网暴露任何控制端口" -ForegroundColor DarkGray
 
 $cursorPath      = Join-Path $ConfigRoot ".cursor\mcp.json"

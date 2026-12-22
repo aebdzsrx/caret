@@ -391,6 +391,21 @@ func watchProjectChanges(ctx context.Context, ref *SessionRef, workspace, localD
 
 	failedHashes := make(map[string]string)
 	reportedDeletes := make(map[string]bool)
+	lastScanError := ""
+	reportScan := func(err error) {
+		if watchCtx.Err() != nil {
+			return
+		}
+		if err != nil {
+			if msg := err.Error(); msg != lastScanError {
+				lastScanError = msg
+				uiLine(style(cYellow, "⚠ 项目同步暂停："+sanitizeSingleLine(msg)))
+			}
+		} else if lastScanError != "" {
+			lastScanError = ""
+			uiLine(style(cGreen, "✓ 项目扫描已恢复，继续同步。"))
+		}
+	}
 
 	for {
 		select {
@@ -399,6 +414,7 @@ func watchProjectChanges(ctx context.Context, ref *SessionRef, workspace, localD
 			return nil
 		case <-ticker.C:
 			changes, err := baseline.changes(watchCtx, localDir)
+			reportScan(err)
 			if err != nil {
 				if watchCtx.Err() != nil {
 					uiLine(style(cDim, "已退出保存自动同步监听。"))
@@ -429,6 +445,7 @@ func watchProjectChanges(ctx context.Context, ref *SessionRef, workspace, localD
 				return nil
 			}
 			changes, err = baseline.changes(watchCtx, localDir)
+			reportScan(err)
 			if err != nil {
 				continue
 			}
@@ -513,13 +530,26 @@ func runSingleFileEditUI(ctx context.Context, ref *SessionRef, workDir, remotePa
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(editDir)
 
 	fileName := path.Base(strings.ReplaceAll(remotePath, "\\", "/"))
 	if fileName == "" || fileName == "." || fileName == "/" {
 		fileName = "edited.txt"
 	}
 	localFile := filepath.Join(editDir, fileName)
+	pushFailed := false
+	var cleanSHA string // 下载基线或最后一次确认写入的内容
+	if !filepath.IsLocal(fileName) || fileName == ".." {
+		localFile = filepath.Join(editDir, "edited.txt")
+	}
+	defer func() {
+		sha, err := hashLocalFileSHA256(localFile)
+		if !pushFailed && ((err == nil && cleanSHA != "" && sha == cleanSHA) || (cleanSHA == "" && errors.Is(err, os.ErrNotExist))) {
+			if err := os.RemoveAll(editDir); err == nil {
+				return
+			}
+		}
+		uiLine(style(cYellow, "⚠ 未清理编辑副本（未同步或无法确认状态）："+sanitizeSingleLine(editDir)))
+	}()
 
 	var probe ReadReply
 	probeErr := callIdempotentWithReconnect(ctx, ref, "fs.read", map[string]any{
@@ -551,6 +581,7 @@ func runSingleFileEditUI(ctx context.Context, ref *SessionRef, workDir, remotePa
 			return wErr
 		}
 		isNewFile = true
+		cleanSHA = fmt.Sprintf("%x", sha256.Sum256(nil))
 	} else {
 		if probe.Size > 32<<20 {
 			ans, pErr := promptText(ctx, fmt.Sprintf("远端文件体积较大 (%s)，确认拉取至本机编辑器打开吗？[y/N]", FormatBytes(probe.Size)))
@@ -576,12 +607,22 @@ func runSingleFileEditUI(ctx context.Context, ref *SessionRef, workDir, remotePa
 		}
 	}
 
+	if !isNewFile {
+		cleanSHA = baseSHA
+	}
 	activeEditor, _, openErr := selectAndOpenLocalFileEditor(ctx, workDir, localFile, false)
 	if openErr != nil {
 		return openErr
 	}
 
-	pushOnce := func(force bool) (bool, error) {
+	pushOnce := func(ctx context.Context, force bool) (changed bool, retErr error) {
+		defer func() {
+			if retErr != nil {
+				pushFailed = true
+			} else if changed {
+				pushFailed = false
+			}
+		}()
 		curSHA, hErr := hashLocalFileSHA256(localFile)
 		if hErr != nil {
 			return false, hErr
@@ -589,14 +630,11 @@ func runSingleFileEditUI(ctx context.Context, ref *SessionRef, workDir, remotePa
 		if !isNewFile && curSHA == baseSHA && !force {
 			return false, nil
 		}
-		if isNewFile {
-			st, stErr := os.Stat(localFile)
-			if stErr == nil && st.Size() == 0 && !force && baseSHA == "" {
-				// 允许新建空文件主动按回车推送，但如果与上一版完全相同则跳过
-			}
-		}
 		sess := ref.Session()
-		useGuarded := !force && (sess == nil || sess.PeerHasCap(CapUploadGuardV1))
+		if !force && sess != nil && !sess.PeerHasCap(CapUploadGuardV1) {
+			return false, errors.New("对端不支持 SHA-256 乐观锁，未回传；请升级对端或明确使用 force")
+		}
+		useGuarded := !force
 		var pushErr error
 		var savedSHA string
 		if useGuarded {
@@ -623,6 +661,7 @@ func runSingleFileEditUI(ctx context.Context, ref *SessionRef, workDir, remotePa
 			return false, pushErr
 		}
 		baseSHA = savedSHA
+		cleanSHA = savedSHA
 		isNewFile = false
 		return true, nil
 	}
@@ -637,7 +676,7 @@ func runSingleFileEditUI(ctx context.Context, ref *SessionRef, workDir, remotePa
 		cmd := strings.TrimSpace(ans)
 		switch strings.ToLower(cmd) {
 		case "q", "quit", "exit":
-			uiLine(style(cDim, "已结束单文件编辑并清理本机临时副本。"))
+			uiLine(style(cDim, "已结束单文件编辑。"))
 			return nil
 		case "o", "open":
 			ed, _, rErr := reopenLocalFileEditor(ctx, workDir, localFile, activeEditor)
@@ -658,14 +697,14 @@ func runSingleFileEditUI(ctx context.Context, ref *SessionRef, workDir, remotePa
 		case "w", "watch":
 			watchSingleFileLoop(ctx, localFile, remotePath, &baseSHA, &isNewFile, pushOnce)
 		case "force":
-			changed, pErr := pushOnce(true)
+			changed, pErr := pushOnce(ctx, true)
 			if pErr != nil {
 				uiLine(style(cRed, "✗ 强制覆盖失败："+sanitizeSingleLine(pErr.Error())))
 			} else if changed {
 				uiLine(style(cGreen, "✓ 已强制覆盖回传至远端（B 端保留回滚基线）："+sanitizeSingleLine(remotePath)))
 			}
 		default:
-			changed, pErr := pushOnce(false)
+			changed, pErr := pushOnce(ctx, false)
 			if pErr != nil {
 				uiLine(style(cRed, "✗ 回传未成功："+sanitizeSingleLine(pErr.Error())))
 				low := strings.ToLower(pErr.Error())
@@ -673,7 +712,7 @@ func runSingleFileEditUI(ctx context.Context, ref *SessionRef, workDir, remotePa
 					uiLine(style(cYellow, "  提示：远端文件可能已被其他人修改；如确认以你当前版本为准，可输入 force 回车强制覆盖。"))
 				}
 			} else if !changed {
-				uiLine(style(cDim, "  （文件内容未发生变化；如需新建 0 字节文件并强制写入可输入 force，否则保存后再按回车）"))
+				uiLine(style(cDim, "  （文件内容未发生变化）"))
 			} else {
 				uiLine(style(cGreen, "✓ 已安全覆盖回传至远端："+sanitizeSingleLine(remotePath)))
 			}
@@ -681,7 +720,7 @@ func runSingleFileEditUI(ctx context.Context, ref *SessionRef, workDir, remotePa
 	}
 }
 
-func watchSingleFileLoop(ctx context.Context, localFile, remotePath string, baseSHA *string, isNewFile *bool, pushOnce func(bool) (bool, error)) {
+func watchSingleFileLoop(ctx context.Context, localFile, remotePath string, baseSHA *string, isNewFile *bool, pushOnce func(context.Context, bool) (bool, error)) {
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	inputDone := make(chan struct{})
 	go func() {
@@ -696,6 +735,7 @@ func watchSingleFileLoop(ctx context.Context, localFile, remotePath string, base
 
 	uiLine(style(cCyan, "  ⟳ 单文件保存自动同步已开启（按 Ctrl+S 保存即回传，按回车停止监听）..."))
 	lastFailedSHA := ""
+	emptySHA := fmt.Sprintf("%x", sha256.Sum256(nil))
 	ticker := time.NewTicker(800 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -709,6 +749,9 @@ func watchSingleFileLoop(ctx context.Context, localFile, remotePath string, base
 			if err != nil {
 				continue
 			}
+			if *isNewFile && curSHA == emptySHA {
+				continue
+			}
 			if !*isNewFile && curSHA == *baseSHA {
 				continue
 			}
@@ -720,10 +763,10 @@ func watchSingleFileLoop(ctx context.Context, localFile, remotePath string, base
 				return
 			}
 			curSHA2, err := hashLocalFileSHA256(localFile)
-			if err != nil || (!*isNewFile && curSHA2 == *baseSHA) {
+			if err != nil || (*isNewFile && curSHA2 == emptySHA) || (!*isNewFile && curSHA2 == *baseSHA) {
 				continue
 			}
-			changed, pErr := pushOnce(false)
+			changed, pErr := pushOnce(watchCtx, false)
 			if pErr != nil {
 				if watchCtx.Err() == nil {
 					lastFailedSHA = curSHA2

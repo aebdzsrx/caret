@@ -31,15 +31,16 @@ type ExecRequest struct {
 }
 
 type ExecReply struct {
-	Command      string `json:"command"`
-	WorkDir      string `json:"work_dir"`
-	ExitCode     int    `json:"exit_code"`
-	Stdout       string `json:"stdout"`
-	Stderr       string `json:"stderr"`
-	TimedOut     bool   `json:"timed_out,omitempty"`
-	Truncated    bool   `json:"truncated,omitempty"`
-	StreamCapped bool   `json:"stream_capped,omitempty"`
-	DurationMs   int64  `json:"duration_ms"`
+	Command      string         `json:"command"`
+	WorkDir      string         `json:"work_dir"`
+	ExitCode     int            `json:"exit_code"`
+	Stdout       string         `json:"stdout"`
+	Stderr       string         `json:"stderr"`
+	TimedOut     bool           `json:"timed_out,omitempty"`
+	Truncated    bool           `json:"truncated,omitempty"`
+	StreamCapped bool           `json:"stream_capped,omitempty"`
+	DurationMs   int64          `json:"duration_ms"`
+	Backup       *BackupTxReply `json:"backup,omitempty"`
 }
 
 type SysInfoReply struct {
@@ -59,17 +60,17 @@ type SysInfoReply struct {
 	BackupBytes          int64      `json:"backup_bytes,omitempty"`
 	BackupGuide          string     `json:"backup_guide,omitempty"`
 	DefaultDir           string     `json:"default_dir"`
-	LANIPs         []string   `json:"lan_ips,omitempty"`
-	GlobalIPv6s    []string   `json:"global_ipv6s,omitempty"`
-	Drives         []FileItem `json:"drives,omitempty"`
-	ServerTime     string     `json:"server_time"`
-	MemTotalBytes  uint64     `json:"mem_total_bytes,omitempty"`
-	MemAvailBytes  uint64     `json:"mem_avail_bytes,omitempty"`
-	DiskTotalBytes uint64     `json:"disk_total_bytes,omitempty"`
-	DiskFreeBytes  uint64     `json:"disk_free_bytes,omitempty"`
-	LoadAvg        string     `json:"load_avg,omitempty"`
-	CPUUsagePct    *float64   `json:"cpu_usage_pct,omitempty"`
-	CPUWindowMs    int64      `json:"cpu_window_ms,omitempty"`
+	LANIPs               []string   `json:"lan_ips,omitempty"`
+	GlobalIPv6s          []string   `json:"global_ipv6s,omitempty"`
+	Drives               []FileItem `json:"drives,omitempty"`
+	ServerTime           string     `json:"server_time"`
+	MemTotalBytes        uint64     `json:"mem_total_bytes,omitempty"`
+	MemAvailBytes        uint64     `json:"mem_avail_bytes,omitempty"`
+	DiskTotalBytes       uint64     `json:"disk_total_bytes,omitempty"`
+	DiskFreeBytes        uint64     `json:"disk_free_bytes,omitempty"`
+	LoadAvg              string     `json:"load_avg,omitempty"`
+	CPUUsagePct          *float64   `json:"cpu_usage_pct,omitempty"`
+	CPUWindowMs          int64      `json:"cpu_window_ms,omitempty"`
 }
 
 func describePathContract(fullAccess bool, peerOS string) (sandboxMode, virtualRoot, pathRule string) {
