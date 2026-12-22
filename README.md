@@ -1,32 +1,28 @@
-# caret
+<p align="center">
+  <img src="docs/brand/banner.png" width="100%" alt="caret · 用本地编辑器，改远端代码">
+</p>
 
-**让远程协助像在本地开发一样自然。**
+<p align="center">
+  <a href="https://github.com/aebdzsrx/caret/releases/tag/v0.9.0"><img src="docs/brand/release.png" width="115" alt="版本 v0.9.0"></a>
+  <a href="源码/go.mod"><img src="docs/brand/go.png" width="82" alt="Go 1.25"></a>
+  <img src="docs/brand/os.png" width="151" alt="Windows 和 Linux">
+  <img src="docs/brand/arch.png" width="151" alt="amd64 和 arm64">
+  <a href="AI接入/AI接入速查卡_给AI看.md"><img src="docs/brand/ai.png" width="80" alt="AI 与 MCP 接入"></a>
+</p>
 
-caret 是一款面向开发者的临时终端远程协助工具。对方只开放一个项目目录，你就能用自己的编辑器帮他改代码。
+<p align="center">
+  <strong><a href="https://github.com/aebdzsrx/caret/releases/download/v0.9.0/caret-v0.9.0-full.zip">下载 v0.9.0 完整包</a></strong> · <a href="使用说明与接手文档.md">使用指南</a> · <a href="AI接入/AI接入速查卡_给AI看.md">AI 接入</a> · <a href="0.9.0-更新说明.md">更新说明</a> · <a href="源码/">源码</a>
+</p>
 
-`v0.9.0` · Windows / Linux · amd64 / arm64 · Go 1.25
+**caret 是一款面向开发者的临时终端远程协助工具。** 同事的项目在他电脑上跑不起来？他可以只开放项目目录，你在自己的电脑上查日志、用熟悉的编辑器改配置，再把改动传回去。双方无需共享桌面，也不用提前配置 SSH。
+
+如果你们碰巧改了同一份文件，回传前的 SHA-256 校验会提示冲突。即使连接中断，`edit` 退出时也会保留未确认同步的修改，并告诉你副本在哪儿。
 
 开发：**wzx**　｜　测试：**cris谢**
 
-[下载 v0.9.0 完整包](https://github.com/aebdzsrx/caret/releases/download/v0.9.0/caret-v0.9.0-full.zip) · [使用说明](使用说明与接手文档.md) · [AI 接入](AI接入/AI接入速查卡_给AI看.md) · [源码](源码/)
+## 第一次远程协助
 
-## v0.9.0 更新亮点
-
-- **回传失败，改动还在。** 退出 `edit` 时，如果本地修改没有确认同步成功，caret 会保留副本并提示路径。清理 `assist-local/` 前请先取走副本。
-- **回滚时再次检查文件。** 即使选择 `FORCE`，恢复期间发现文件又被修改，也会停止后续操作。已恢复的文件不会自动撤销。
-- **AI 编辑区分漏填和删除。** `edit_file` 拒绝缺失或为 `null` 的 `replacement`，只有显式传入空字符串才会删除匹配文本。
-
-[查看完整更新说明](0.9.0-更新说明.md) · [比较 v0.7.0 与 v0.9.0](https://github.com/aebdzsrx/caret/compare/v0.7.0...v0.9.0)
-
-## 为什么做 caret？
-
-比如，朋友的项目在他电脑上启动不了。你想看最后几十行日志，搜一下配置，再改两处代码。为了这十几分钟，让他先配置 SSH、开放端口，或者把整台电脑的桌面交给你，都有点折腾。
-
-用 caret，他可以只开放出问题的项目目录。你在自己的电脑上查日志、用熟悉的编辑器改代码，再把改动传回去。他可以在自己的终端里重新运行项目，确认问题解决后结束协助。整个过程不需要共享桌面，也不要求他安装你的开发环境。
-
-## 一次协助怎么进行？
-
-请下载 Release 中的 `caret-v0.9.0-full.zip` 并完整解压。GitHub 自动生成的 Source code 压缩包不含预编译程序。这个版本的程序文件名和终端提示仍沿用 `remote-assist`。
+双方下载并解压 [完整包](https://github.com/aebdzsrx/caret/releases/download/v0.9.0/caret-v0.9.0-full.zip)，无需安装 Go。GitHub 自动生成的 Source code 压缩包不含预编译程序。启动后看到的 `remote-assist` 是客户端的程序名。
 
 1. **两边启动同一个客户端。** 使用完整包时，Windows 运行 `assist-windows.bat`，Linux 运行 `sh assist-linux.sh`。需要帮助的人选 B，提供帮助的人选 A。
 2. **由 B 端决定开放范围。** A 端输入 B 端提供的 16 位临时配对码。首次接入仍需 B 端当场确认。只改项目文件时，选「指定目录 · 全量备份」即可，这个模式不允许远程执行命令。
@@ -77,3 +73,11 @@ go run . --version
 ```
 
 启动脚本内嵌的是发布时的源码快照，并不会动态读取 `源码/` 下的本地修改。开发时请直接从 Go 模块运行。完整包内的 `SHA256SUMS.txt` 用于核对六个程序、三个脚本和更新说明；Release 另附整个 ZIP 的 SHA-256 校验文件。
+
+## v0.9.0 更新亮点
+
+- **回传失败，改动还在。** 退出 `edit` 时，如果本地修改没有确认同步成功，caret 会保留副本并提示路径。清理 `assist-local/` 前请先取走副本。
+- **回滚时再次检查文件。** 即使选择 `FORCE`，恢复期间发现文件又被修改，也会停止后续操作。已恢复的文件不会自动撤销。
+- **AI 编辑区分漏填和删除。** `edit_file` 拒绝缺失或为 `null` 的 `replacement`，只有显式传入空字符串才会删除匹配文本。
+
+[查看完整更新说明](0.9.0-更新说明.md) · [比较 v0.7.0 与 v0.9.0](https://github.com/aebdzsrx/caret/compare/v0.7.0...v0.9.0)
