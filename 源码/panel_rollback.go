@@ -37,6 +37,10 @@ func runRollbackMenu(ctx context.Context, workDir string, audit *AuditLogger) er
 		return err
 	}
 	defer release()
+	return runRollbackMenuLocked(ctx, workDir, audit)
+}
+
+func runRollbackMenuLocked(ctx context.Context, workDir string, audit *AuditLogger) error {
 	sessions, err := listRollbackSessions(workDir)
 	if err != nil {
 		return err
@@ -44,19 +48,20 @@ func runRollbackMenu(ctx context.Context, workDir string, audit *AuditLogger) er
 	uiBlank()
 	if len(sessions) == 0 {
 		uiCard("B 端会话回滚恢复", cYellow, []string{
-			style(cDim, "本机当前没有可恢复的历史协助备份会话（支持：全盘深度备份 / 全盘微量备份 / 指定目录全量备份）。"),
+			style(cDim, "本机当前没有可恢复的历史备份会话（支持：全盘深度备份 / 全盘微量备份 / 指定目录全量备份，含远程协助与本机 AI 会话）。"),
 		})
 		return nil
 	}
 
 	uiCard("B 端会话回滚恢复", cYellow, []string{
-		"选择一个已结束的协助会话以还原备份原件（会话结束后若文件被外部二次修改，默认自动检测冲突并停止以保护最新改动）。",
+		"每次协助/本机 AI 会话独立隔离存档；选择一个会话先核对起止时间、状态与文件明细后再决定是否回滚。",
 	})
 	uiBlank()
 
 	options := make([]string, 0, len(sessions)+1)
 	for i, session := range sessions {
 		modeBadge := formatRollbackModeBadge(session.BackupMode)
+		srcBadge := badge(cBlue, formatSessionSourceLabel(session.Source))
 		opTag := badge(cDim, "无文件变动")
 		switch {
 		case session.OpCount > 0 && session.ProtectedFiles > 0:
@@ -66,9 +71,10 @@ func runRollbackMenu(ctx context.Context, workDir string, audit *AuditLogger) er
 		case session.ProtectedFiles > 0:
 			opTag = badge(cCyan, fmt.Sprintf("预锁基线 %d 项 (%s)", session.ProtectedFiles, FormatBytes(session.BackupBytes)))
 		}
-		options = append(options, fmt.Sprintf("%s  %s  %s  %s  %s  %s",
+		options = append(options, fmt.Sprintf("%s  %s  %s %s %s  %s  %s",
 			style(cBold+cCyan, fmt.Sprintf("%2d", i+1)),
-			session.Created.Local().Format("2006-01-02 15:04:05"),
+			formatSessionTimeWindow(session),
+			srcBadge,
 			modeBadge,
 			opTag,
 			style(cGreen, sanitizeSingleLine(session.Scope)),
@@ -80,24 +86,11 @@ func runRollbackMenu(ctx context.Context, workDir string, audit *AuditLogger) er
 		return err
 	}
 	picked := sessions[choice-1]
-	cardRows := []string{
-		uiKV("会话编号", picked.ID),
-		uiKV("备份档位", formatRollbackModeBadge(picked.BackupMode)),
-		uiKV("创建时间", picked.Created.Local().Format("2006-01-02 15:04:05")),
-		uiKV("保护范围", sanitizeSingleLine(picked.Scope)),
-		uiKV("记录变更", fmt.Sprintf("%d 次变更操作", picked.OpCount)),
+	detail, dErr := inspectRollbackSessionDetail(workDir, picked.ID)
+	if dErr != nil {
+		detail = RollbackSessionDetail{Info: picked}
 	}
-	if picked.BackupMode == BackupModeDeepTx || picked.BackupMode == BackupModeMicro {
-		cardRows = append(cardRows, uiKV("留底规模", fmt.Sprintf("%d 个保护条目 · 原件占用 %s", picked.ProtectedFiles, FormatBytes(picked.BackupBytes))))
-		if picked.BackupMode == BackupModeMicro {
-			cardRows = append(cardRows, style(cDim, "说明：微量备份仅还原已纳入留底的 <=2MiB 关键小文件，未备份的 >2MiB 大文件保持现状。"))
-		}
-		if picked.ExecCount > 0 {
-			cardRows = append(cardRows, style(cYellow, fmt.Sprintf("注意：该会话期间曾执行过 %d 条远程命令；回滚仅还原已纳入文件接口或 backup_tx 保护的文件，不会逆转进程/服务等非文件副作用。", picked.ExecCount)))
-		}
-	}
-	uiBlank()
-	uiCard("确认还原会话", cYellow, cardRows)
+	renderRollbackDetailCard("确认还原会话（按会话隔离）", detail)
 	uiBlank()
 	promptMsg := "确认恢复此会话改动过的所有受保护文件吗？（输入 YES 安全还原，其他取消）"
 	if picked.BackupMode == BackupModeDeepTx || picked.BackupMode == BackupModeMicro {
@@ -114,14 +107,14 @@ func runRollbackMenu(ctx context.Context, workDir string, audit *AuditLogger) er
 		return nil
 	}
 	err = restoreRollbackSessionWithForce(workDir, picked.ID, isForce)
-	detail := "B 端已恢复会话文件 (mode=" + picked.BackupMode + ")"
+	detailLog := "B 端已恢复会话文件 (mode=" + picked.BackupMode + ")"
 	if isForce {
-		detail += " [FORCE]"
+		detailLog += " [FORCE]"
 	}
 	if err != nil {
-		detail = err.Error()
+		detailLog = err.Error()
 	}
-	audit.Record("B", "session_rollback", picked.ID, detail, err == nil, nil)
+	audit.Record("B", "session_rollback", picked.ID, detailLog, err == nil, nil)
 	if err == nil {
 		uiLine(style(cGreen+cBold, "✓ 已成功恢复会话 "+picked.ID+" 的受保护文件改动！"))
 	}

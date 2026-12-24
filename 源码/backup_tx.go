@@ -202,8 +202,10 @@ func newFullBackupSession(workDir string, box *FSBox, mode string) (*fullBackupS
 	info := rollbackSessionInfo{
 		ID:         filepath.Base(dir),
 		BackupMode: mode,
+		Source:     SessionSourceRemoteB,
 		Scope:      scopeDesc,
 		Created:    time.Now().UTC(),
+		Status:     SessionStatusActive,
 	}
 	st := fullBackupPersistedState{
 		BackupMode:    mode,
@@ -232,6 +234,22 @@ func newFullBackupSession(workDir string, box *FSBox, mode string) (*fullBackupS
 
 func (s *fullBackupSession) ID() string   { return s.info.ID }
 func (s *fullBackupSession) Mode() string { return s.info.BackupMode }
+
+func (s *fullBackupSession) SetSource(source string) {
+	if s == nil {
+		return
+	}
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.info.Source = source
+	if s.dir != "" {
+		_ = writeRollbackJSON(filepath.Join(s.dir, "session.json"), s.info)
+	}
+}
 
 func (s *fullBackupSession) queryDiskSpace() (total uint64, free uint64) {
 	if s == nil {
@@ -1030,8 +1048,13 @@ func (s *fullBackupSession) AfterCommandExec(abortCh <-chan struct{}, cmdText, w
 	_ = s.persistLocked()
 }
 
-// FinalizeSession 在会话关闭前执行一次轻量收尾状态同步，落盘最终 LastKnown 快照。
+// FinalizeSession 在会话关闭前执行一次轻量收尾状态同步，落盘最终 LastKnown 快照与关闭时间。
 func (s *fullBackupSession) FinalizeSession() {
+	s.FinalizeSessionWithStatus(SessionStatusClosed)
+}
+
+// FinalizeSessionWithStatus 在会话结束或中止时更新终态快照与 session.json 关闭时间及状态。
+func (s *fullBackupSession) FinalizeSessionWithStatus(status string) {
 	if s == nil {
 		return
 	}
@@ -1041,6 +1064,17 @@ func (s *fullBackupSession) FinalizeSession() {
 		s.state.OpCount++
 	}
 	_ = s.persistLocked()
+	if s.info.Status != SessionStatusRolledBack {
+		now := time.Now().UTC()
+		if strings.TrimSpace(status) == "" {
+			status = SessionStatusClosed
+		}
+		s.info.ClosedAt = &now
+		s.info.Status = status
+		if s.dir != "" {
+			_ = writeRollbackJSON(filepath.Join(s.dir, "session.json"), s.info)
+		}
+	}
 }
 
 func (s *fullBackupSession) refreshModifiedBaselinesLocked(abortCh <-chan struct{}) bool {
@@ -1424,7 +1458,17 @@ func restoreFullBackupSession(workDir, id string, force bool) error {
 		}
 		return fmt.Errorf("部分恢复：未留底的移动内容或其上级路径已保留，未标记为全部恢复：%s%s", strings.Join(retained, "、"), more)
 	}
-	return writeRollbackJSON(filepath.Join(sessionDir, "restored.json"), time.Now().UTC())
+	if err := writeRollbackJSON(filepath.Join(sessionDir, "restored.json"), time.Now().UTC()); err != nil {
+		return err
+	}
+	_ = updateRollbackSessionMeta(sessionDir, func(info *rollbackSessionInfo) {
+		now := time.Now().UTC()
+		if info.ClosedAt == nil {
+			info.ClosedAt = &now
+		}
+		info.Status = SessionStatusRolledBack
+	})
+	return nil
 }
 
 func writeFullBackupOriginalHostFile(e *fullBackupEntry, originalsDir string, beforePublish func() error) error {

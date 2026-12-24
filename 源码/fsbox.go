@@ -234,6 +234,9 @@ func (b *FSBox) Close() error {
 	if b.fullBackup != nil {
 		b.fullBackup.FinalizeSession()
 	}
+	if b.rollback != nil {
+		b.rollback.FinalizeSession(SessionStatusClosed)
+	}
 	b.Abort()
 	b.treeMu.Lock()
 	r := b.lockedRoot

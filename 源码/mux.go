@@ -34,12 +34,10 @@ const (
 	ctrlBurstMaxFrames = 8
 )
 
-var (
-	keepAliveInterval    = 12 * time.Second
-	keepAliveIdleMaxAge  = 42 * time.Second // 连续超过 3.5 个心跳周期无入站数据则判定死连接
-	frameWriteTimeout    = 45 * time.Second // 单帧底层写入上限，黑洞连接不再永久卡住发送器
-	watchdogTickInterval = 5 * time.Second
-)
+// 参数在连接启动前确定，后台协程不读取可变的全局计时器配置。
+type muxTiming struct {
+	ping, idle, write, tick time.Duration
+}
 
 // TransportKind 标识当前会话承载的底层传输介质类型。
 type TransportKind uint8
@@ -94,6 +92,7 @@ type writeDeadliner interface {
 // SecureFrameConn 在流连接上提供带严格递增计数器 Nonce 的 AES-256-GCM 加密帧读写，
 // 内置两级赤字轮转（DRR）单发送协程、连接级非重叠缓冲复用、底层写期限与半帧立即熔断。
 type SecureFrameConn struct {
+	timing         muxTiming
 	raw            io.ReadWriteCloser
 	recvMu         sync.Mutex
 	sendAEAD       cipher.AEAD
@@ -118,6 +117,9 @@ type SecureFrameConn struct {
 
 func (c *SecureFrameConn) ensureInit() {
 	c.initOnce.Do(func() {
+		if c.timing == (muxTiming{}) {
+			c.timing = muxTiming{ping: 12 * time.Second, idle: 42 * time.Second, write: 45 * time.Second, tick: 5 * time.Second}
+		}
 		if c.plainBuf == nil {
 			c.plainBuf = make([]byte, 0, 32*1024)
 		}
@@ -411,7 +413,7 @@ func (c *SecureFrameConn) sealAndWriteWire(frameType byte, reqID uint64, payload
 	// 复用非重叠连接级缓冲直接追加密文，写完下一帧继续复用。
 	_ = c.sendAEAD.Seal(wire[:frameHeaderSz], nonce[:], plain, aad[:])
 
-	deadline := time.Now().Add(frameWriteTimeout)
+	deadline := time.Now().Add(c.timing.write)
 	if dl, ok := c.raw.(writeDeadliner); ok {
 		_ = dl.SetWriteDeadline(deadline)
 	}
@@ -705,6 +707,7 @@ func NewMuxSession(conn *SecureFrameConn, transportDesc string) *MuxSession {
 }
 
 func NewMuxSessionWithKind(conn *SecureFrameConn, kind TransportKind, transportDesc string) *MuxSession {
+	conn.ensureInit()
 	conn.touchRx()
 	return &MuxSession{
 		conn:        conn,
@@ -903,17 +906,17 @@ func (s *MuxSession) ProbeAlive(timeout time.Duration) bool {
 // keepAliveLoop 只负责按需发心跳；断线判定完全交给独立的 watchdogLoop。
 func (s *MuxSession) keepAliveLoop() {
 	go s.watchdogLoop()
-	ticker := time.NewTicker(keepAliveInterval)
+	ticker := time.NewTicker(s.conn.timing.ping)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-s.closedCh:
 			return
 		case <-ticker.C:
-			if time.Since(s.conn.LastActivity()) < keepAliveInterval/2 {
+			if time.Since(s.conn.LastActivity()) < s.conn.timing.ping/2 {
 				continue
 			}
-			pingCtx, cancel := context.WithTimeout(context.Background(), keepAliveInterval)
+			pingCtx, cancel := context.WithTimeout(context.Background(), s.conn.timing.ping)
 			err := s.conn.WriteFrameContext(pingCtx, framePing, s.nextID.Add(1), nil)
 			cancel()
 			if err != nil && !IsNotSentError(err) {
@@ -927,9 +930,9 @@ func (s *MuxSession) keepAliveLoop() {
 // watchdogLoop 仅观察入站 LastActivity()（绝不混入出站时间避免自发 Ping 喂狗失聪）及底层在途写耗时，
 // 不调用任何发送方法，永不被发送队列阻塞。
 func (s *MuxSession) watchdogLoop() {
-	ticker := time.NewTicker(watchdogTickInterval)
+	ticker := time.NewTicker(s.conn.timing.tick)
 	defer ticker.Stop()
-	maxWriteStall := frameWriteTimeout + watchdogTickInterval
+	maxWriteStall := s.conn.timing.write + s.conn.timing.tick
 
 	for {
 		select {
@@ -942,7 +945,7 @@ func (s *MuxSession) watchdogLoop() {
 					return
 				}
 			}
-			if time.Since(s.conn.LastActivity()) > keepAliveIdleMaxAge {
+			if time.Since(s.conn.LastActivity()) > s.conn.timing.idle {
 				s.shutdown(errors.New("心跳检测超时，底层网络连接已中断"))
 				return
 			}

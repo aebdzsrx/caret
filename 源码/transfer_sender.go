@@ -34,6 +34,7 @@ var flateWriterPool = sync.Pool{
 
 // TransferProgress 实时传输指标快照（用于终端进度条与 AI 状态回报）。
 type TransferProgress struct {
+	LeaseUntil    time.Time `json:"-"`
 	FileName      string
 	AckedBytes    int64
 	TotalBytes    int64
@@ -234,6 +235,9 @@ func sendFile(
 
 	var totalRetransmits atomic.Uint32
 	var commitSHA string
+	if targetSHA == "" && expectedLocalSHA != "" {
+		commitSHA = expectedLocalSHA
+	}
 	var responseTimeouts int
 	var lastSess *MuxSession
 	var jobInitialized atomic.Bool
@@ -612,7 +616,13 @@ func sendAttemptOnce(
 			}
 		}()
 	}
-	totalHex, err := hashDownloadFile(ctx, sess.Done(), io.LimitReader(f, fileSize))
+	source := io.LimitReader(f, fileSize)
+	if onProgress != nil && fileSize >= 8<<20 {
+		source = withHashProgress(source, fileSize, "发送校验 SHA-256", func(line string) {
+			onProgress(TransferProgress{FileName: fileName, AckedBytes: fileSize, TotalBytes: fileSize, DoneChunks: totalChunks, TotalChunks: totalChunks, Stage: line})
+		})
+	}
+	totalHex, err := hashDownloadFile(ctx, sess.Done(), source)
 	stopHB()
 	if err != nil {
 		if ctx.Err() != nil {

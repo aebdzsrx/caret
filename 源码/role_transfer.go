@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -18,22 +20,62 @@ func RunRoleLargeTransfer(ctx context.Context, cfg RuntimePaths, audit *AuditLog
 	})
 	uiBlank()
 
-	sub, err := promptChoice(ctx, []string{
-		style(cBold+cCyan, "1") + "  我要发送大文件   " + style(cDim, "输入接收方密钥，断网自动重连续传直至整文件哈希核验通过"),
-		style(cBold+cGreen, "2") + "  我要接收大文件   " + style(cDim, "选定保存目录生成接收密钥，严格封禁任何远程命令与目录读取"),
-		style(cDim, "0") + "  返回主菜单",
-	}, 2)
-	if err != nil || sub == 0 {
-		return nil
+	store, storeErr := localLeaseStore(cfg.WorkDir)
+	if storeErr == nil {
+		store.prune()
+		task, err := store.read()
+		if err == nil && task.valid(cfg.WorkDir, time.Now()) {
+			create, err := store.manage(ctx, cfg, audit, task)
+			if err != nil || !create {
+				return err
+			}
+		} else if err != nil && !os.IsNotExist(err) {
+			storeErr = err
+		}
 	}
-
-	if sub == 1 {
-		return runDedicatedSender(ctx, cfg, audit)
+	for {
+		role, err := promptChoice(ctx, []string{
+			style(cBold+cCyan, "1") + "  我要发送大文件",
+			style(cBold+cGreen, "2") + "  我要接收大文件",
+			style(cDim, "0") + "  返回主菜单",
+		}, 2)
+		if err != nil || role == 0 {
+			return err
+		}
+		uiLine("请选择传输模式（双方选择相同模式）")
+		mode, err := promptChoice(ctx, []string{
+			"1  普通传输    断网自动重连，退出后停止",
+			"2  三小时托管  " + leaseLoginHint(),
+			"0  返回上一级",
+		}, 2)
+		if err != nil {
+			return err
+		}
+		if mode == 0 {
+			continue
+		}
+		hosted := mode == 2
+		if hosted {
+			if storeErr != nil {
+				return fmt.Errorf("托管记录不可用，请选择普通传输：%w", storeErr)
+			}
+			store.prune()
+			if _, err := os.Stat(store.file); !os.IsNotExist(err) {
+				if err != nil {
+					return err
+				}
+				uiLine("已有托管任务。可新建普通传输，或返回主菜单重新进入 3 解除原任务。")
+				continue
+			}
+		}
+		if role == 1 {
+			return runDedicatedSender(ctx, cfg, audit, hosted)
+		}
+		return runDedicatedReceiver(ctx, cfg, audit, hosted)
 	}
-	return runDedicatedReceiver(ctx, cfg, audit)
 }
 
-func runDedicatedSender(ctx context.Context, cfg RuntimePaths, audit *AuditLogger) error {
+func runDedicatedSender(ctx context.Context, cfg RuntimePaths, audit *AuditLogger, hosted bool) error {
 	var filePath string
 	for {
 		raw, err := promptText(ctx, "请输入或拖入要发送的本地大文件路径（输入 0 返回）:")
@@ -72,8 +114,45 @@ func runDedicatedSender(ctx context.Context, cfg RuntimePaths, audit *AuditLogge
 		break
 	}
 
+	ref := newTransferRef(ctx, cfg, key, "")
+	defer func() {
+		if cur := ref.Session(); cur != nil {
+			cur.CloseGracefully("大文件发送已完成")
+		}
+	}()
+
+	var first *MuxSession
+	for {
+		var err error
+		first, _, err = ref.AcquireForTransfer(ctx, 0)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil || err == ErrTransferReconnectDenied {
+			return err
+		}
+		uiLine("尚未接通，继续等待接收端…")
+	}
+	if hosted {
+		if !first.PeerHasCap(leaseCap) {
+			return fmt.Errorf("对方未开启三小时托管，请双方都选模式 2，或都使用普通传输")
+		}
+		return offerLease(ctx, cfg, audit, first, filePath)
+	}
+	if first.PeerHasCap(leaseRequiredCap) {
+		return fmt.Errorf("接收方选择了三小时托管，请双方选择相同的传输模式")
+	}
+	return sendDedicated(ctx, audit, ref, filePath, nil)
+}
+func newTransferRef(ctx context.Context, cfg RuntimePaths, key InviteKey, taskID string) *SessionRef {
 	clientID := newRandomClientID()
+	if taskID != "" {
+		clientID = taskID
+	}
 	var attemptSeq atomic.Uint64
+	if taskID != "" {
+		attemptSeq.Store(uint64(time.Now().UnixNano()))
+	}
 	localCaps := LocalCapabilities()
 	host, _ := os.Hostname()
 
@@ -86,13 +165,14 @@ func runDedicatedSender(ctx context.Context, cfg RuntimePaths, audit *AuditLogge
 		}
 	}
 
-	dialTransfer := func(cCtx context.Context, attempt int) (*MuxSession, *ChunkAckRouter, error) {
+	var connected bool // SessionRef 串行拨号，首次拨号传入的 attempt 也可能为 1。
+	dialTransfer := func(cCtx context.Context, _ int) (*MuxSession, *ChunkAckRouter, error) {
 		for retry := 0; ; retry++ {
 			if cCtx.Err() != nil {
 				return nil, nil, cCtx.Err()
 			}
 			s, err := ConnectByKey(cCtx, key, func(msg string) {
-				if attempt == 0 && retry == 0 {
+				if !connected && retry == 0 {
 					uiLine(style(cDim, "  · "+sanitizeSingleLine(msg)))
 				}
 			}, cfg.RelayURL)
@@ -104,7 +184,9 @@ func runDedicatedSender(ctx context.Context, cfg RuntimePaths, audit *AuditLogge
 				continue
 			}
 			router := NewChunkAckRouter()
-			s.SetPullDataHandler(dispatchPullDataFrame)
+			if taskID == "" {
+				s.SetPullDataHandler(dispatchPullDataFrame)
+			}
 			s.Start(nil, nil, router.Dispatch)
 			var grant AccessGrant
 			if gErr := s.CallContext(cCtx, "session.request_access", AccessRequest{
@@ -126,37 +208,76 @@ func runDedicatedSender(ctx context.Context, cfg RuntimePaths, audit *AuditLogge
 				return nil, nil, ErrTransferReconnectDenied
 			}
 			s.SetPeerCapabilities(grant.Capabilities)
-			if attempt > 0 {
-				fmt.Println()
-				uiLine(style(cGreen, "✓ 弱网自动重连成功（"+sanitizeSingleLine(s.TransportDesc())+"），已按位图跳过已确认分块继续传输..."))
-			} else {
-				uiLine(style(cGreen, "✓ 专线已接通（"+sanitizeSingleLine(s.TransportDesc())+"），开始高速校验传输..."))
+			if taskID != "" && !s.PeerHasCap(leaseCap) {
+				s.CloseGracefully("not a file lease")
+				return nil, nil, ErrTransferReconnectDenied
 			}
+			if connected {
+				fmt.Println()
+				uiLine(style(cGreen, "✓ 弱网自动重连成功（"+sanitizeSingleLine(s.TransportDesc())+"），正在核对续传进度..."))
+			} else {
+				uiLine(style(cGreen, "✓ 专线已接通（"+sanitizeSingleLine(s.TransportDesc())+"），正在准备传输..."))
+			}
+			connected = true
 			return s, router, nil
 		}
 	}
 
 	ref := NewSessionRef(nil, nil, dialTransfer)
 	ref.SetBaseContext(ctx)
-	defer func() {
-		if cur := ref.Session(); cur != nil {
-			cur.CloseGracefully("大文件发送已完成")
-		}
-	}()
 
+	return ref
+}
+
+func sendDedicated(ctx context.Context, audit *AuditLogger, ref *SessionRef, filePath string, t *fileLease) error {
 	t0 := time.Now()
 	audit.Record("Sender", "large_send_start", filePath, "", true, nil)
-	res, err := SendFileResilient(ctx, ref.AcquireForTransfer, filePath, "", renderProgressBar, func(note string) {
+	expected := ""
+	progress := renderProgressBar
+	if t != nil {
+		expected = t.File.SHA
+		progress = func(p TransferProgress) { p.LeaseUntil = t.expires(); renderProgressBar(p) }
+	}
+	if runtime.GOOS == "linux" {
+		var mu sync.Mutex
+		var last time.Time
+		progress = func(p TransferProgress) {
+			mu.Lock()
+			defer mu.Unlock()
+			if p.Stage != "" {
+				uiLine(sanitizeSingleLine(p.Stage))
+				last = time.Now()
+				return
+			}
+			if time.Since(last) < 3*time.Second {
+				return
+			}
+			last = time.Now()
+			line := transferLine("发送 "+p.FileName, p.AckedBytes, p.TotalBytes, p.SpeedBps)
+			if t != nil {
+				line += " · 托管至 " + t.expires().Local().Format("15:04:05")
+			}
+			uiLine(line)
+		}
+	}
+	res, err := sendFile(ctx, ref.AcquireForTransfer, filePath, "", "", expected, progress, func(note string) {
 		fmt.Println()
 		uiLine(style(cYellow, "⚠ "+sanitizeSingleLine(note)))
 	})
 	fmt.Println()
 	if err != nil {
 		audit.Record("Sender", "large_send_failed", filePath, err.Error(), false, nil)
+		if t != nil {
+			return err
+		}
 		uiLine(style(cRed, "✗ 传输未完成："+sanitizeSingleLine(err.Error())))
 		return nil
 	}
 
+	if t != nil && ref.Session() != nil {
+		var ack bool
+		_ = ref.Session().CallContext(ctx, "transfer.finished", t.ID, &ack, 5*time.Second, nil)
+	}
 	cost := time.Since(t0).Round(100 * time.Millisecond)
 	audit.Record("Sender", "large_send_done", filePath, fmt.Sprintf("remote=%s sha256=%s cost=%s", res.SavedPath, res.VerifiedSHA, cost), true, nil)
 
@@ -173,31 +294,55 @@ func runDedicatedSender(ctx context.Context, cfg RuntimePaths, audit *AuditLogge
 	return nil
 }
 
-func runDedicatedReceiver(ctx context.Context, cfg RuntimePaths, audit *AuditLogger) error {
-	defaultRecv := filepath.Join(cfg.WorkDir, "received")
-	_ = os.MkdirAll(defaultRecv, 0755)
+// 接收的用户文件不属于运行时数据，不能放在受保护的工作目录中。
+func defaultReceiveDir(workDir string) string {
+	return filepath.Join(filepath.Dir(filepath.Clean(workDir)), "received")
+}
 
-	rawDir, err := promptText(ctx, fmt.Sprintf("请输入文件接收保存目录（直接回车默认保存到 %s）:", defaultRecv))
+func openDedicatedReceiveBox(workDir, dir string) (*FSBox, error) {
+	work, err := resolveRollbackPath(workDir)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if rawDir == "0" || strings.EqualFold(rawDir, "exit") {
-		return nil
-	}
-	saveDir := defaultRecv
-	if rawDir != "" {
-		saveDir = CleanUserPath(rawDir)
-	}
-	if err := os.MkdirAll(saveDir, 0755); err != nil {
-		uiLine(style(cRed, "✗ 无法创建保存目录："+sanitizeSingleLine(err.Error())))
-		return nil
-	}
-	box, err := OpenFSBox(false, saveDir)
+	target, err := resolveRollbackPath(dir)
 	if err != nil {
+		return nil, err
+	}
+	if containsRollbackPath(work, target) {
+		return nil, fmt.Errorf("%w，请选择 assist-local 以外的接收目录", errAssistWorkDirProtected)
+	}
+	if err := os.MkdirAll(target, 0700); err != nil {
+		return nil, fmt.Errorf("无法创建保存目录：%w", err)
+	}
+	box, err := OpenFSBox(false, target)
+	if err != nil {
+		return nil, err
+	}
+	box.rollbackWorkDir = workDir
+	return box, nil
+}
+
+func runDedicatedReceiver(ctx context.Context, cfg RuntimePaths, audit *AuditLogger, hosted bool) error {
+	defaultRecv := defaultReceiveDir(cfg.WorkDir)
+	var box *FSBox
+	for {
+		rawDir, err := promptText(ctx, fmt.Sprintf("请输入文件接收保存目录（回车默认保存到 %s，输入 0 返回）:", defaultRecv))
+		if err != nil {
+			return err
+		}
+		switch strings.ToLower(rawDir) {
+		case "0", "menu", "back", "exit":
+			return nil
+		case "":
+			rawDir = defaultRecv
+		}
+		box, err = openDedicatedReceiveBox(cfg.WorkDir, CleanUserPath(rawDir))
+		if err == nil {
+			break
+		}
 		uiLine(style(cRed, "✗ "+sanitizeSingleLine(err.Error())))
-		return nil
 	}
-	box.rollbackWorkDir = cfg.WorkDir
+	saveDir := box.rootPath
 
 	key, err := NewInviteKey()
 	if err != nil {
@@ -212,7 +357,12 @@ func runDedicatedReceiver(ctx context.Context, cfg RuntimePaths, audit *AuditLog
 		_ = box.Close()
 		return err
 	}
-	defer hostEp.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			hostEp.Close()
+		}
+	}()
 
 	recvCtx, stopRecv := context.WithCancel(ctx)
 	defer stopRecv()
@@ -221,6 +371,7 @@ func runDedicatedReceiver(ctx context.Context, cfg RuntimePaths, audit *AuditLog
 		uiLine(style(cGreen, "  ✓ "+sanitizeSingleLine(msg)))
 	})
 	ctrl.PreApproveReceiveOnly(box)
+	ctrl.receiver.consoleProgress = true
 	ctrl.SetSessionEventHook(func(event string, sess *MuxSession) {
 		if event == "reconnected" && sess != nil {
 			uiLine(style(cCyan, "  · 发送端已激活传输通道（"+sanitizeSingleLine(sess.TransportDesc())+"）"))
@@ -237,22 +388,40 @@ func runDedicatedReceiver(ctx context.Context, cfg RuntimePaths, audit *AuditLog
 	if offCode := hostEp.OfflineCode(); offCode != "" {
 		rows = append(rows, uiKV("局域网直连", style(cCyan, offCode)+"  "+style(cDim, "("+hostEp.OfflineCodeTarget()+")")))
 	}
-	rows = append(rows, style(cDim, "支持断网无限次重连断点续收。全部接收完毕后输入 exit 回车返回主菜单。"))
+	if hosted {
+		rows = append(rows, "三小时托管 · 等待发送方申请，核对文件并同意后才启用。输入 0 返回。")
+	} else {
+		rows = append(rows, "普通传输 · 支持断网重连。接收完毕后输入 0 返回主菜单。")
+	}
 
 	uiBlank()
 	uiCard("大文件接收专线已开启", cGreen, rows)
 
 	// 复用串行受管 exitWatchController，确保退出回主菜单前同步等待后台读协程排空结束，绝不吞掉主菜单首行输入！
-	exitWatch := newExitWatchController(recvCtx, func() {
-		stopRecv()
+	exitWatch := newExitWatchController(recvCtx, func(cmd string) bool {
+		if cmd == "exit" {
+			stopRecv()
+			return true
+		}
+		return false
 	})
 	defer exitWatch.Pause()
+	setup := &leaseSetup{cfg: cfg, dir: saveDir, watch: exitWatch, stop: stopRecv}
+	if hosted {
+		ctrl.leaseSetup = setup
+	}
 
 	for {
 		sess, aErr := hostEp.AcceptSession(recvCtx)
 		if aErr != nil {
 			exitWatch.Pause()
 			ctrl.Close()
+			if task, unlock := setup.take(); task != nil {
+				defer unlock()
+				hostEp.Close()
+				closed = true
+				return setup.store.run(ctx, cfg, audit, *task, true)
+			}
 			uiLine(style(cDim, "已关闭大文件接收专线。"))
 			return nil
 		}

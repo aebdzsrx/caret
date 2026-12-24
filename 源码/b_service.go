@@ -14,18 +14,19 @@ import (
 )
 
 const (
-	CapPullV2        = "pull_v2"
-	CapAbortV1       = "abort_v1"
-	CapTakeoverV1    = "takeover_v1"
-	CapTarV1         = "tar_v1"
-	CapUploadGuardV1 = "upload_guard_v1"
-	CapBackupTxV1    = "backup_tx_v1"
+	CapPullV2           = "pull_v2"
+	CapAbortV1          = "abort_v1"
+	CapTakeoverV1       = "takeover_v1"
+	CapTarV1            = "tar_v1"
+	CapUploadGuardV1    = "upload_guard_v1"
+	CapBackupTxV1       = "backup_tx_v1"
+	CapOnlineRollbackV1 = "online_rollback_v1"
 
 	pendingActivationTimeout = 10 * time.Second
 )
 
 func LocalCapabilities() []string {
-	return []string{CapPullV2, CapAbortV1, CapTakeoverV1, CapTarV1, CapUploadGuardV1, CapBackupTxV1}
+	return []string{CapPullV2, CapAbortV1, CapTakeoverV1, CapTarV1, CapUploadGuardV1, CapBackupTxV1, CapOnlineRollbackV1}
 }
 
 func newRandomClientID() string {
@@ -59,6 +60,8 @@ const (
 
 // EndpointController 承载被操控端（B）的权限门禁、三分支重连接管状态机、文件沙箱、命令引擎及受管上传/下载/归档器。
 type EndpointController struct {
+	leaseSetup *leaseSetup
+	lease      *leaseReceiver
 	ctx        context.Context
 	cancel     context.CancelFunc
 	audit      *AuditLogger
@@ -66,12 +69,15 @@ type EndpointController struct {
 	onLog      func(string)
 	onEvent    func(event string, sess *MuxSession)
 
-	consentMu sync.Mutex
+	consentMu  sync.Mutex
+	rollbackMu sync.Mutex
+	rollbackWG sync.WaitGroup
 
 	mu               sync.RWMutex
 	mode             EndpointMode
 	approved         bool
 	closing          bool
+	rollingBack      bool
 	box              *FSBox
 	receiver         *TransferReceiver
 	downloader       *DownloadManager
@@ -137,11 +143,11 @@ func (e *EndpointController) PreApproveReceiveOnly(box *FSBox) {
 }
 
 // Close 严格五步原子撤销序列：
-// 1. 关闸拒新并快照全部会话与资源；
+// 1. 关闸拒新并快照全部会话；
 // 2. 取消控制器专属上下文 ctrlCancel()（打断命令进程树、搜索归档及可中断哈希）；
 // 3. 对全部绑定会话调用 ForceClose 强关底层连接解写阻塞，并向上传/下载器广播中断；
-// 4. 在不持有任何锁的前提下等待 e.inFlight.Wait() 自然排空全部在途任务（零裸关 FD 竞态）；
-// 5. 依次释放接收器、下载句柄管理器、归档临时文件与 FSBox 沙箱根句柄。
+// 4. 在不持有任何锁的前提下等待 e.inFlight 与 e.rollbackWG 自然排空全部在途任务；
+// 5. 依次释放最终的接收器、下载句柄管理器、归档临时文件与 FSBox（写入会话关闭时间与关闭状态）。
 func (e *EndpointController) Close() {
 	e.mu.Lock()
 	if e.closing {
@@ -161,24 +167,18 @@ func (e *EndpointController) Close() {
 	clear(e.activated)
 	e.activeSession = nil
 
-	recv := e.receiver
-	e.receiver = nil
-	dl := e.downloader
-	e.downloader = nil
-	arc := e.archiver
-	e.archiver = nil
-	box := e.box
-	e.box = nil
+	recvAbort := e.receiver
+	dlAbort := e.downloader
 	e.mu.Unlock()
 
 	if e.cancel != nil {
 		e.cancel()
 	}
-	if recv != nil {
-		recv.AbortAll()
+	if recvAbort != nil {
+		recvAbort.AbortAll()
 	}
-	if dl != nil {
-		dl.AbortAll()
+	if dlAbort != nil {
+		dlAbort.AbortAll()
 	}
 	closeErr := errors.New("被操控端已关闭会话")
 	for _, s := range allSessions {
@@ -188,6 +188,18 @@ func (e *EndpointController) Close() {
 	}
 
 	e.inFlight.Wait()
+	e.rollbackWG.Wait()
+
+	e.mu.Lock()
+	recv := e.receiver
+	e.receiver = nil
+	dl := e.downloader
+	e.downloader = nil
+	arc := e.archiver
+	e.archiver = nil
+	box := e.box
+	e.box = nil
+	e.mu.Unlock()
 
 	if recv != nil {
 		recv.CloseAll()
@@ -199,7 +211,16 @@ func (e *EndpointController) Close() {
 		arc.CloseAll()
 	}
 	if box != nil {
+		recID := box.BackupSessionID()
+		bMode := box.BackupMode()
 		_ = box.Close()
+		if e.audit != nil && recID != "" {
+			e.audit.Record("B", "session_close", recID, fmt.Sprintf("会话结束已封存恢复点 (mode=%s)", bMode), true, map[string]string{
+				"recovery_id": recID,
+				"backup_mode": bMode,
+				"status":      SessionStatusClosed,
+			})
+		}
 	}
 }
 
@@ -250,6 +271,9 @@ func (e *EndpointController) BindSession(sess *MuxSession, ackRouter *ChunkAckRo
 				return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: msg}
 			}
 			defer e.inFlight.Done()
+			if e.lease != nil && (cf.TransferID != e.lease.task.File.TID || !e.lease.active()) {
+				return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, Error: "分块不属于当前托管任务"}
+			}
 			return recv.HandleChunk(cf)
 		},
 		func(ack ChunkAck) {
@@ -290,6 +314,10 @@ func (e *EndpointController) enterInFlight(sess *MuxSession, requireApproved boo
 		return nil, nil, nil, nil, 0, errors.New("被操控端正在关闭会话")
 	}
 	if requireApproved {
+		if e.rollingBack {
+			e.mu.RUnlock()
+			return nil, nil, nil, nil, 0, errors.New("被操控端正在执行当前会话回滚，请稍候再试")
+		}
 		if !e.approved || e.box == nil {
 			e.mu.RUnlock()
 			return nil, nil, nil, nil, 0, errors.New("被操控端（B）尚未同意连接或已拒绝访问")
@@ -303,6 +331,252 @@ func (e *EndpointController) enterInFlight(sess *MuxSession, requireApproved boo
 	box, recv, dl, arc, mode := e.box, e.receiver, e.downloader, e.archiver, e.mode
 	e.mu.RUnlock()
 	return box, recv, dl, arc, mode, nil
+}
+
+func (e *EndpointController) isAuthorizedAssistSession(sess *MuxSession) bool {
+	if e == nil {
+		return false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return !e.closing && e.approved && e.mode == EndpointModeAssist && e.box != nil && sess != nil && e.activated[sess] && e.activeSession == sess
+}
+
+func reopenAssistBox(workDir string, fullAccess bool, rootPath, backupMode, source string, freeSpaceFn func(string) (uint64, uint64)) (*FSBox, error) {
+	box, err := OpenFSBox(fullAccess, rootPath)
+	if err != nil {
+		return nil, err
+	}
+	box.rollbackWorkDir = workDir
+	switch backupMode {
+	case BackupModeDeepTx, BackupModeMicro:
+		fb, bErr := newFullBackupSession(workDir, box, backupMode)
+		if bErr != nil {
+			_ = box.Close()
+			return nil, bErr
+		}
+		if freeSpaceFn != nil {
+			fb.freeSpaceFn = freeSpaceFn
+		}
+		fb.SetSource(source)
+		box.fullBackup = fb
+	case BackupModeFolderFull:
+		rb, rErr := newRollbackSession(workDir, box)
+		if rErr != nil {
+			_ = box.Close()
+			return nil, rErr
+		}
+		rb.SetSource(source)
+		box.rollback = rb
+	}
+	return box, nil
+}
+
+func (e *EndpointController) CurrentRollbackPreview() (RollbackSessionDetail, error) {
+	e.mu.RLock()
+	if e.closing {
+		e.mu.RUnlock()
+		return RollbackSessionDetail{}, errors.New("被操控端正在关闭会话")
+	}
+	if !e.approved || e.box == nil || e.mode != EndpointModeAssist {
+		e.mu.RUnlock()
+		return RollbackSessionDetail{}, errors.New("当前没有可回滚的活动协助会话")
+	}
+	workDir := e.box.rollbackWorkDir
+	sessionID := e.box.BackupSessionID()
+	e.mu.RUnlock()
+
+	if strings.TrimSpace(workDir) == "" || strings.TrimSpace(sessionID) == "" {
+		return RollbackSessionDetail{}, errors.New("当前协助会话未开启备份保护")
+	}
+	return inspectRollbackSessionDetail(workDir, sessionID)
+}
+
+func (e *EndpointController) RollbackCurrentSession(actor string, allowForce bool) (OnlineRollbackReply, error) {
+	if e == nil {
+		return OnlineRollbackReply{}, errors.New("控制器未初始化")
+	}
+	e.rollbackWG.Add(1)
+	defer e.rollbackWG.Done()
+	e.rollbackMu.Lock()
+	defer e.rollbackMu.Unlock()
+
+	e.mu.Lock()
+	if e.closing {
+		e.mu.Unlock()
+		return OnlineRollbackReply{}, errors.New("被操控端正在关闭会话")
+	}
+	if !e.approved || e.box == nil || e.mode != EndpointModeAssist {
+		e.mu.Unlock()
+		return OnlineRollbackReply{}, errors.New("当前没有可回滚的活动协助会话")
+	}
+	if e.rollingBack {
+		e.mu.Unlock()
+		return OnlineRollbackReply{}, errors.New("已有在线回滚正在进行中")
+	}
+	oldBox := e.box
+	oldSessionID := oldBox.BackupSessionID()
+	workDir := oldBox.rollbackWorkDir
+	if strings.TrimSpace(workDir) == "" || strings.TrimSpace(oldSessionID) == "" {
+		e.mu.Unlock()
+		return OnlineRollbackReply{}, errors.New("当前协助会话未开启备份保护，无法回滚")
+	}
+	fullAccess := oldBox.fullAccess
+	rootPath := oldBox.rootPath
+	backupMode := oldBox.BackupMode()
+	var freeFn func(string) (uint64, uint64)
+	if oldBox.fullBackup != nil {
+		freeFn = oldBox.fullBackup.freeSpaceFn
+	}
+	oldRecv := e.receiver
+	oldDL := e.downloader
+	oldArc := e.archiver
+	e.rollingBack = true
+	e.receiver = nil
+	e.downloader = nil
+	e.archiver = nil
+	e.box = nil
+	e.mu.Unlock()
+
+	if oldRecv != nil {
+		oldRecv.AbortAll()
+	}
+	if oldDL != nil {
+		oldDL.AbortAll()
+	}
+	e.inFlight.Wait()
+
+	preview, prevErr := inspectRollbackSessionDetail(workDir, oldSessionID)
+	restoredChanges := 0
+	source := SessionSourceRemoteB
+	if prevErr == nil {
+		restoredChanges = len(preview.Changes)
+		if strings.TrimSpace(preview.Info.Source) != "" {
+			source = preview.Info.Source
+		}
+	}
+
+	if oldRecv != nil {
+		oldRecv.CloseAll()
+	}
+	if oldDL != nil {
+		oldDL.CloseAll()
+	}
+	if oldArc != nil {
+		oldArc.CloseAll()
+	}
+	_ = oldBox.Close()
+
+	if e.audit != nil {
+		e.audit.Record(actor, "session_close", oldSessionID, fmt.Sprintf("在线回滚封存旧恢复点 (mode=%s)", backupMode), true, map[string]string{
+			"recovery_id": oldSessionID,
+			"backup_mode": backupMode,
+			"status":      SessionStatusClosed,
+		})
+	}
+
+	restoreErr := restoreRollbackSessionWithForce(workDir, oldSessionID, allowForce)
+	if restoreErr != nil {
+		if e.audit != nil {
+			e.audit.Record(actor, "session_rollback", oldSessionID, restoreErr.Error(), false, map[string]string{
+				"recovery_id": oldSessionID,
+				"backup_mode": backupMode,
+			})
+		}
+		e.mu.Lock()
+		closingNow := e.closing
+		e.mu.Unlock()
+		if !closingNow {
+			if reopened, rErr := reopenAssistBox(workDir, fullAccess, rootPath, backupMode, source, freeFn); rErr == nil {
+				e.mu.Lock()
+				if e.closing {
+					e.rollingBack = false
+					e.mu.Unlock()
+					_ = reopened.Close()
+					return OnlineRollbackReply{}, restoreErr
+				}
+				e.box = reopened
+				e.receiver = NewTransferReceiver(reopened, e.audit, e.onLog)
+				e.downloader = NewDownloadManager(reopened, e.audit)
+				e.archiver = NewArchiveManager(reopened)
+				e.rollingBack = false
+				e.mu.Unlock()
+				if e.audit != nil {
+					if nid := reopened.BackupSessionID(); nid != "" {
+						e.audit.Record("B", "session_open", nid, fmt.Sprintf("回滚受阻后开启新恢复点继续连线 (mode=%s)", backupMode), true, map[string]string{
+							"recovery_id": nid,
+							"backup_mode": backupMode,
+							"source":      source,
+						})
+					}
+				}
+				return OnlineRollbackReply{}, fmt.Errorf("%w（原恢复点 %s 仍完整保留在历史回滚列表；当前会话已切换至新恢复点继续连线）", restoreErr, oldSessionID)
+			}
+			e.mu.Lock()
+			e.approved = false
+			e.rollingBack = false
+			e.mu.Unlock()
+		} else {
+			e.mu.Lock()
+			e.rollingBack = false
+			e.mu.Unlock()
+		}
+		return OnlineRollbackReply{}, restoreErr
+	}
+
+	if e.audit != nil {
+		detail := fmt.Sprintf("%s 在线回滚当前会话 (%d 项变更, mode=%s)", actor, restoredChanges, backupMode)
+		if allowForce {
+			detail += " [FORCE]"
+		}
+		e.audit.Record(actor, "session_rollback", oldSessionID, detail, true, map[string]string{
+			"recovery_id": oldSessionID,
+			"backup_mode": backupMode,
+		})
+	}
+
+	newBox, openErr := reopenAssistBox(workDir, fullAccess, rootPath, backupMode, source, freeFn)
+	if openErr != nil {
+		e.mu.Lock()
+		e.approved = false
+		e.rollingBack = false
+		e.mu.Unlock()
+		return OnlineRollbackReply{}, fmt.Errorf("旧会话已回滚成功，但重建协助环境失败：%w", openErr)
+	}
+
+	newID := newBox.BackupSessionID()
+	e.mu.Lock()
+	if e.closing {
+		e.rollingBack = false
+		e.mu.Unlock()
+		_ = newBox.Close()
+		return OnlineRollbackReply{}, errors.New("被操控端正在关闭会话")
+	}
+	e.box = newBox
+	e.receiver = NewTransferReceiver(newBox, e.audit, e.onLog)
+	e.downloader = NewDownloadManager(newBox, e.audit)
+	e.archiver = NewArchiveManager(newBox)
+	e.rollingBack = false
+	e.mu.Unlock()
+
+	if e.audit != nil && newID != "" {
+		e.audit.Record("B", "session_open", newID, fmt.Sprintf("回滚后原地开启新恢复点 (prev=%s mode=%s)", oldSessionID, backupMode), true, map[string]string{
+			"recovery_id": newID,
+			"backup_mode": backupMode,
+			"source":      source,
+		})
+	}
+	if e.onLog != nil {
+		e.onLog(fmt.Sprintf("%s 已回滚会话 %s（还原 %d 项），并自动开启新恢复点 %s", actor, oldSessionID, restoredChanges, newID))
+	}
+	return OnlineRollbackReply{
+		OK:                  true,
+		RolledBackSessionID: oldSessionID,
+		NewSessionID:        newID,
+		BackupMode:          backupMode,
+		RestoredChanges:     restoredChanges,
+		Message:             fmt.Sprintf("已回滚当前会话 %s（还原 %d 处变更），并自动开启新恢复点 %s 继续协作。", oldSessionID, restoredChanges, newID),
+	}, nil
 }
 
 func isReceiveOnlyAllowedMethod(method string) bool {
@@ -347,6 +621,15 @@ func (e *EndpointController) handleAccessRequest(sess *MuxSession, body json.Raw
 
 	// 场景 A：大文件接收专线模式（预授权单向接收目录）
 	if curMode == EndpointModeReceiveOnly {
+		if e.leaseSetup != nil || e.lease != nil {
+			localCaps = append(localCaps, leaseCap)
+			if e.leaseSetup != nil {
+				localCaps = append(localCaps, leaseRequiredCap)
+			}
+		}
+		if e.lease != nil && (req.ClientID != e.lease.task.ID || !e.lease.active()) {
+			return AccessGrant{Reason: "非当前托管任务或已失效"}, nil
+		}
 		if req.Mode != "transfer" {
 			reason := "当前端点仅开启了大文件接收专线，拒绝远程操控接入请求"
 			if e.audit != nil {
@@ -528,7 +811,16 @@ func (e *EndpointController) promptAndActivateAssist(
 		oldArc.CloseAll()
 	}
 	if oldBox != nil {
+		oldRecID := oldBox.BackupSessionID()
+		oldMode := oldBox.BackupMode()
 		_ = oldBox.Close()
+		if e.audit != nil && oldRecID != "" {
+			e.audit.Record("B", "session_close", oldRecID, fmt.Sprintf("会话切换重新授权并封存恢复点 (mode=%s)", oldMode), true, map[string]string{
+				"recovery_id": oldRecID,
+				"backup_mode": oldMode,
+				"status":      SessionStatusClosed,
+			})
+		}
 	}
 
 	if e.audit != nil {
@@ -537,7 +829,9 @@ func (e *EndpointController) promptAndActivateAssist(
 			details = map[string]string{
 				"recovery_id": recID,
 				"backup_mode": newBox.BackupMode(),
+				"source":      SessionSourceRemoteB,
 			}
+			e.audit.Record("B", "session_open", recID, fmt.Sprintf("开启协助恢复点 (mode=%s source=%s)", newBox.BackupMode(), SessionSourceRemoteB), true, details)
 		}
 		e.audit.Record("B", "consent_granted", newBox.ScopeSummary(), "链路="+sess.TransportDesc(), true, details)
 	}
@@ -564,12 +858,40 @@ func (e *EndpointController) handleRPC(sess *MuxSession, method string, body jso
 		return e.handleAccessRequest(sess, body)
 	}
 
+	if method == "session.rollback_preview" {
+		if !e.isAuthorizedAssistSession(sess) {
+			return nil, errors.New("当前连接未获授权或已失效，禁止预览回滚")
+		}
+		return e.CurrentRollbackPreview()
+	}
+
+	if method == "session.rollback" {
+		if !e.isAuthorizedAssistSession(sess) {
+			return nil, errors.New("当前连接未获授权或已失效，禁止执行在线回滚")
+		}
+		return e.RollbackCurrentSession("A", false)
+	}
+
 	box, recv, dl, arc, mode, err := e.enterInFlight(sess, true)
 	if err != nil {
 		return nil, err
 	}
 	defer e.inFlight.Done()
 
+	if mode == EndpointModeReceiveOnly {
+		if e.lease != nil {
+			return e.lease.rpc(e.ctx, sess, recv, method, body)
+		}
+		if e.leaseSetup != nil {
+			if method == "transfer.offer" || method == "transfer.activate" {
+				return e.leaseSetup.handle(e.ctx, sess, method, body)
+			}
+			if e.leaseSetup.switched.Load() {
+				return nil, errors.New("即将切换至独立托管通道")
+			}
+			return nil, errors.New("接收方已选择三小时托管，请双方选择相同的传输模式")
+		}
+	}
 	if mode == EndpointModeReceiveOnly && !isReceiveOnlyAllowedMethod(method) {
 		denyErr := errors.New("当前为大文件接收专线模式，禁止执行命令或读写其他文件")
 		e.logOp("rpc_blocked", method, "拦截越权指令", denyErr)

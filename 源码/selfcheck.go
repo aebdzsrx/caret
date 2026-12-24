@@ -145,7 +145,7 @@ func ExecuteSelfCheck(parent context.Context, paths RuntimePaths) error {
 	}
 	defer ai.Close()
 
-	reqBody, _ := json.Marshal(map[string]any{"path": "hello.txt", "text": "你好，0.9.0 自检内容"})
+	reqBody, _ := json.Marshal(map[string]any{"path": "hello.txt", "text": "你好，1.0.0 自检内容"})
 	httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+ai.Addr+"/v1/files/write", bytes.NewReader(reqBody))
 	httpReq.Header.Set("Authorization", "Bearer "+ai.Token)
 	httpReq.Header.Set("Content-Type", "application/json")

@@ -6,13 +6,14 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"remoteassist/internal/term"
 )
 
 const (
-	AppVersion = "0.9.0"
+	AppVersion = "1.0.0"
 
 	cReset  = "\x1b[0m"
 	cBold   = "\x1b[1m"
@@ -319,6 +320,9 @@ func renderProgressBar(p TransferProgress) {
 	}
 
 	var extras []string
+	if !p.LeaseUntil.IsZero() {
+		extras = append(extras, "托管剩余:"+time.Until(p.LeaseUntil).Round(time.Second).String())
+	}
 	if p.ResumedChunks > 0 && p.TotalChunks > 0 {
 		extras = append(extras, fmt.Sprintf("续传:%d块", p.ResumedChunks))
 	}

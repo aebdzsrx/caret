@@ -5,7 +5,7 @@ set "HERE=%~dp0"
 set "TARGET=%~dp0assist-local"
 echo.
 echo ╭──────────────────────────────────────────────────────────╮
-echo │  终端远程协助 v0.9.0 · 一键彻底清理卸载工具              │
+echo │  终端远程协助 v1.0.0 · 一键彻底清理卸载工具              │
 echo ╰──────────────────────────────────────────────────────────╯
 echo.
 if not exist "%TARGET%" goto no_target
@@ -35,6 +35,13 @@ choice /C NY /N /M "  继续清理？[N/Y]: "
 if not errorlevel 2 goto cancelled
 if errorlevel 3 goto cancelled
 :skip_log
+if not exist "%TARGET%\bin\remote-assist.exe" goto lease_done
+"%TARGET%\bin\remote-assist.exe" --workdir "%TARGET%" --cancel-transfer
+if not errorlevel 1 goto lease_done
+echo   [! 暂停卸载] 请先在主菜单 3 → 2 解除本机托管，再重试。
+if not "%ASSIST_NO_PAUSE%"=="1" pause
+exit /b 1
+:lease_done
 echo   [• 清理中] 正在停止本目录关联的后台服务与辅助进程...
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$raw=$env:TARGET; if(-not $raw){exit 0}; try{$full=[IO.Path]::GetFullPath($raw)}catch{$full=$raw}; $rp=Resolve-Path -LiteralPath $full -ErrorAction SilentlyContinue; if($rp){$full=$rp.Path}; $t=$full.TrimEnd('\') + '\'; if($t.Length -le 3){exit 0}; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and ( ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($t, [StringComparison]::OrdinalIgnoreCase)) -or ($_.Name -in @('powershell.exe','pwsh.exe','curl.exe') -and $_.CommandLine -and $_.CommandLine.IndexOf($t, [StringComparison]::OrdinalIgnoreCase) -ge 0) ) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 timeout /t 1 /nobreak >nul 2>&1
@@ -44,7 +51,7 @@ timeout /t 1 /nobreak >nul 2>&1
 rd /s /q "%TARGET%" >nul 2>&1
 if exist "%TARGET%" goto partial_clean
 :done_clean
-echo   [✓ 完成] 已彻底清除 assist-local 及全部下载组件与临时缓存，系统零残留！
+echo   [✓ 完成] 已彻底清除 assist-local 及全部下载组件与临时缓存。
 if not "%ASSIST_NO_PAUSE%"=="1" pause
 exit /b 0
 :partial_clean

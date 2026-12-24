@@ -255,7 +255,7 @@ func operatorInteractiveShell(
 		if sess := ref.Session(); sess != nil && sess.PeerHasCap(CapUploadGuardV1) {
 			extraBar += " │ project=代码协助(含保存自动同步)"
 		}
-		extraBar += " │ info=系统体征 │ ai=AI/MCP详情 │ help │ exit"
+		extraBar += " │ rollback=回滚本次 │ info=体征 │ ai=AI/MCP │ help │ menu/exit=回主菜单"
 		uiLine(style(cDim, extraBar))
 	}
 
@@ -303,8 +303,13 @@ func operatorInteractiveShell(
 		rest = strings.TrimSpace(rest)
 
 		switch strings.ToLower(cmd) {
-		case "exit", "quit":
+		case "exit", "quit", "menu", "back":
+			uiLine(style(cDim, "已断开当前协助会话并返回主菜单。"))
 			return nil
+		case "rollback", "rb":
+			if runOperatorRollbackUI(ctx, ref) {
+				refreshList()
+			}
 		case "help", "?":
 			printOperatorHelp(execAllowed)
 		case "ai":
@@ -661,8 +666,42 @@ func printOperatorHelp(execAllowed bool) {
 		"write <路径> <正文>   新建或覆盖文本文件（原样保留正文引号与格式）",
 		"mkdir / mv / rm       创建子目录 / 移动重命名 / 删除文件或目录",
 		cmdLine,
-		"info / ai / exit      实时硬件体征卡片 / 展开 AI & MCP 接口说明 / 退出会话",
+		"rollback / rb         预览并回滚当前这一次连接对远端产生的文件改动（不影响历史记录）",
+		"info / ai             实时硬件体征卡片 / 展开本机 AI & MCP 接口说明",
+		"menu / back / exit    断开当前协助并返回主菜单（主菜单选 0 退出整个程序）",
 	})
+}
+
+func runOperatorRollbackUI(ctx context.Context, ref *SessionRef) bool {
+	sess := ref.Session()
+	if sess == nil || !sess.PeerHasCap(CapOnlineRollbackV1) {
+		uiLine(style(cYellow, "对端版本暂不支持在线回滚指令，请在 B 端主菜单选择「4  B 端会话回滚恢复」。"))
+		return false
+	}
+	var detail RollbackSessionDetail
+	if err := callIdempotentWithReconnect(ctx, ref, "session.rollback_preview", nil, &detail, 15*time.Second, nil); err != nil {
+		uiLine(style(cRed, "✗ 获取远端当前会话回滚预览失败："+sanitizeSingleLine(err.Error())))
+		return false
+	}
+	if len(detail.Changes) == 0 && detail.Info.OpCount == 0 {
+		uiLine(style(cDim, "当前这一次协助会话尚未对远端文件产生修改，无需回滚。"))
+		return false
+	}
+	renderRollbackDetailCard("当前远端会话回滚预览（仅撤销本次连接）", detail)
+	uiLine(style(cDim, "说明：A 端仅可回滚当前这一次会话内受保护的文件改动，不能跨越历史会话或强制覆盖 B 端外部二次修改。"))
+	uiBlank()
+	confirm, pErr := promptText(ctx, "确认向 B 端请求回滚当前会话改动并开启新恢复点吗？（输入 YES 确认，其他取消）")
+	if pErr != nil || !strings.EqualFold(confirm, "YES") {
+		uiLine(style(cDim, "已取消回滚。"))
+		return false
+	}
+	var rep OnlineRollbackReply
+	if err := callMutatingOnce(ctx, ref, "session.rollback", map[string]any{}, &rep, 60*time.Second, nil); err != nil {
+		uiLine(style(cRed, "✗ 在线回滚失败："+sanitizeSingleLine(err.Error())))
+		return false
+	}
+	uiLine(style(cGreen+cBold, "✓ "+sanitizeSingleLine(rep.Message)))
+	return true
 }
 
 func stepUpVirtPath(p string) string {

@@ -562,30 +562,15 @@ func newTestAEADPair(t *testing.T) (cipher.AEAD, cipher.AEAD) {
 
 // ⑦ 测试：看门狗禁自喂狗 + WebSocket 写黑洞熔断 + DRR 双队列防饿死与入队前超时覆盖
 func TestMuxWatchdogNoSelfFeedBlackholeDRRAndQueueTimeout(t *testing.T) {
-	origKA := keepAliveInterval
-	origIdle := keepAliveIdleMaxAge
-	origWT := frameWriteTimeout
-	origTick := watchdogTickInterval
-	t.Cleanup(func() {
-		keepAliveInterval = origKA
-		keepAliveIdleMaxAge = origIdle
-		frameWriteTimeout = origWT
-		watchdogTickInterval = origTick
-	})
-
 	// 子场景 1：对端正常消费出站字节（让 Ping 写出秒成功），但绝不回发 Pong -> 验证 keepAliveLoop 绝不自喂狗，watchdog 准时超时断开
 	t.Run("WatchdogNotFedByOutboundPing", func(t *testing.T) {
-		keepAliveInterval = 35 * time.Millisecond
-		keepAliveIdleMaxAge = 160 * time.Millisecond
-		watchdogTickInterval = 20 * time.Millisecond
-		frameWriteTimeout = 500 * time.Millisecond
-
 		cSide, sSide := net.Pipe()
 		defer cSide.Close()
 		defer sSide.Close()
 
 		a1, a2 := newTestAEADPair(t)
-		secClient := NewSecureFrameConn(cSide, a1, a2)
+		secClient := &SecureFrameConn{raw: cSide, sendAEAD: a1, recvAEAD: a2, timing: muxTiming{ping: 35 * time.Millisecond, idle: 160 * time.Millisecond, tick: 20 * time.Millisecond, write: 500 * time.Millisecond}}
+		secClient.ensureInit()
 		secPeer := NewSecureFrameConn(sSide, a2, a1)
 		defer secPeer.Close()
 
@@ -621,11 +606,6 @@ func TestMuxWatchdogNoSelfFeedBlackholeDRRAndQueueTimeout(t *testing.T) {
 
 	// 子场景 2a：WebSocket 隧道底层 TCP 写缓冲塞满黑洞 -> ws.Conn.SetWriteDeadline 生效并在 frameWriteTimeout 熔断
 	t.Run("WebSocketWriteDeadlineBreaksBlackhole", func(t *testing.T) {
-		keepAliveInterval = 5 * time.Second
-		keepAliveIdleMaxAge = 20 * time.Second
-		frameWriteTimeout = 120 * time.Millisecond
-		watchdogTickInterval = 25 * time.Millisecond
-
 		ln, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -671,7 +651,8 @@ func TestMuxWatchdogNoSelfFeedBlackholeDRRAndQueueTimeout(t *testing.T) {
 		defer wsClient.Close()
 
 		a1, a2 := newTestAEADPair(t)
-		sec := NewSecureFrameConn(wsClient, a1, a2)
+		sec := &SecureFrameConn{raw: wsClient, sendAEAD: a1, recvAEAD: a2, timing: muxTiming{ping: 5 * time.Second, idle: 20 * time.Second, write: 120 * time.Millisecond, tick: 25 * time.Millisecond}}
+		sec.ensureInit()
 		sess := NewMuxSessionWithKind(sec, TransportTunnel, "ws-blackhole")
 		sess.Start(nil, nil, nil)
 		defer sess.ForceClose(nil)
@@ -703,14 +684,10 @@ func TestMuxWatchdogNoSelfFeedBlackholeDRRAndQueueTimeout(t *testing.T) {
 
 	// 子场景 2b：底层连接不支持 SetWriteDeadline 且卡死在 Write 中 -> watchdogLoop 通过 writeStartNano 强制熔断
 	t.Run("WatchdogBreaksStuckActiveWrite", func(t *testing.T) {
-		keepAliveInterval = 5 * time.Second
-		keepAliveIdleMaxAge = 20 * time.Second
-		frameWriteTimeout = 80 * time.Millisecond
-		watchdogTickInterval = 20 * time.Millisecond
-
 		stuck := newStuckNoDeadlineConn()
 		a1, a2 := newTestAEADPair(t)
-		sec := NewSecureFrameConn(stuck, a1, a2)
+		sec := &SecureFrameConn{raw: stuck, sendAEAD: a1, recvAEAD: a2, timing: muxTiming{ping: 5 * time.Second, idle: 20 * time.Second, write: 80 * time.Millisecond, tick: 20 * time.Millisecond}}
+		sec.ensureInit()
 		sess := NewMuxSession(sec, "stuck-writer")
 		sess.Start(nil, nil, nil)
 
@@ -732,11 +709,6 @@ func TestMuxWatchdogNoSelfFeedBlackholeDRRAndQueueTimeout(t *testing.T) {
 
 	// 子场景 3：DRR 两级队列防饿死（连续 8 帧高优后必穿插批量帧）+ CallContext 排队期超时覆盖且不递增 sendSeq
 	t.Run("DRRAntiStarvationAndQueueTimeoutNotSent", func(t *testing.T) {
-		keepAliveInterval = 10 * time.Second
-		keepAliveIdleMaxAge = 30 * time.Second
-		frameWriteTimeout = 5 * time.Second
-		watchdogTickInterval = 2 * time.Second
-
 		cRaw, sRaw := net.Pipe()
 		defer cRaw.Close()
 		defer sRaw.Close()
@@ -745,7 +717,8 @@ func TestMuxWatchdogNoSelfFeedBlackholeDRRAndQueueTimeout(t *testing.T) {
 		gated := &gatedLoopConn{ReadWriteCloser: cRaw, gateCh: gate}
 
 		a1, a2 := newTestAEADPair(t)
-		secC := NewSecureFrameConn(gated, a1, a2)
+		secC := &SecureFrameConn{raw: gated, sendAEAD: a1, recvAEAD: a2, timing: muxTiming{ping: 10 * time.Second, idle: 30 * time.Second, write: 5 * time.Second, tick: 2 * time.Second}}
+		secC.ensureInit()
 		secS := NewSecureFrameConn(sRaw, a2, a1)
 		defer secC.Close()
 		defer secS.Close()

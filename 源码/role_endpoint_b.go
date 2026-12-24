@@ -11,20 +11,20 @@ import (
 	"remoteassist/internal/term"
 )
 
-// exitWatchController 串行管理后台 exit 监听协程，支持在弹出权限确认菜单前同步暂停并排空，彻底杜绝双协程抢 Stdin 吞字。
+// exitWatchController 串行管理后台待机/会话命令监听协程，支持在弹出交互确认前同步暂停并排空，彻底杜绝双协程抢 Stdin 吞字。
 type exitWatchController struct {
-	parent  context.Context
-	onExit  func()
-	mu      sync.Mutex
-	stopCur context.CancelFunc
-	doneCur chan struct{}
-	paused  bool
+	parent    context.Context
+	onCommand func(cmd string) (stopWatch bool)
+	mu        sync.Mutex
+	stopCur   context.CancelFunc
+	doneCur   chan struct{}
+	paused    bool
 }
 
-func newExitWatchController(parent context.Context, onExit func()) *exitWatchController {
+func newExitWatchController(parent context.Context, onCommand func(cmd string) bool) *exitWatchController {
 	w := &exitWatchController{
-		parent: parent,
-		onExit: onExit,
+		parent:    parent,
+		onCommand: onCommand,
 	}
 	w.Resume()
 	return w
@@ -65,24 +65,34 @@ func (w *exitWatchController) Resume() {
 			if pErr != nil {
 				return
 			}
-			trimmed := strings.TrimSpace(line)
-			if strings.EqualFold(trimmed, "exit") || trimmed == "0" {
-				if w.onExit != nil {
-					w.onExit()
+			trimmed := strings.ToLower(strings.TrimSpace(line))
+			switch trimmed {
+			case "exit", "quit", "menu", "back", "0":
+				if w.onCommand == nil || w.onCommand("exit") {
+					return
 				}
-				return
+			case "rollback", "rb":
+				if w.onCommand != nil && w.onCommand("rollback") {
+					return
+				}
 			}
 		}
 	}()
 }
 
-// RunRoleEndpointB 承载被操控者（B）临时密钥展示、并行待激活连接守卫、三分支重连接管与权限门禁交互。
+// RunRoleEndpointB 承载被操控者（B）临时密钥展示、并行待激活连接守卫、三分支重连接管、在线回滚与权限门禁交互。
 func RunRoleEndpointB(ctx context.Context, cfg RuntimePaths, audit *AuditLogger) error {
 	release, err := acquireRollbackLock(cfg.WorkDir)
 	if err != nil {
 		return err
 	}
-	defer release()
+	var lockReleased atomic.Bool
+	releaseOnce := func() {
+		if lockReleased.CompareAndSwap(false, true) {
+			release()
+		}
+	}
+	defer releaseOnce()
 
 	uiBlank()
 	uiCard("选项 2 · 我是被操控者（B）", cGreen, []string{
@@ -111,7 +121,7 @@ func RunRoleEndpointB(ctx context.Context, cfg RuntimePaths, audit *AuditLogger)
 	if offCode := hostEp.OfflineCode(); offCode != "" {
 		cardLines = append(cardLines, uiKV("局域网直连", style(cCyan, offCode)+"  "+style(cDim, "("+hostEp.OfflineCodeTarget()+")")))
 	}
-	cardLines = append(cardLines, style(cDim, "⏳ 正在等待操控者接入... 随时输入 exit 回车可立即取消并销毁密钥。"))
+	cardLines = append(cardLines, style(cDim, "⏳ 正在等待操控者接入... 输入 rollback 查历史回滚，输入 menu / exit 返回主菜单。"))
 
 	uiBlank()
 	uiCard("配对密钥已就绪", cGreen, cardLines)
@@ -121,15 +131,26 @@ func RunRoleEndpointB(ctx context.Context, cfg RuntimePaths, audit *AuditLogger)
 
 	var userExited atomic.Bool
 	var grantedOnce atomic.Bool
+	var openHistoryRollback atomic.Bool
 	firstDeniedCh := make(chan struct{}, 1)
 	acceptErrCh := make(chan error, 1)
+	rollbackReqCh := make(chan struct{}, 1)
 
-	exitWatch := newExitWatchController(runCtx, func() {
+	var exitWatch *exitWatchController
+	exitWatch = newExitWatchController(runCtx, func(cmd string) bool {
+		if cmd == "rollback" {
+			select {
+			case rollbackReqCh <- struct{}{}:
+			default:
+			}
+			return true
+		}
 		userExited.Store(true)
 		if grantedOnce.Load() {
-			audit.Record("B", "manual_exit", "", "用户主动输入 exit 终止会话", true, nil)
+			audit.Record("B", "manual_exit", "", "用户主动输入 "+cmd+" 返回主菜单", true, nil)
 		}
 		stopRun()
+		return true
 	})
 	defer exitWatch.Pause()
 
@@ -137,7 +158,7 @@ func RunRoleEndpointB(ctx context.Context, cfg RuntimePaths, audit *AuditLogger)
 		runCtx,
 		audit,
 		func(cCtx context.Context, mode string, transport string) (*FSBox, bool, error) {
-			// 1. 同步暂停后台 exit 监听协程；2. 排空待机期残留的误敲按键，防止 0ms 自动误授权全盘权限！
+			// 1. 同步暂停后台命令监听协程；2. 排空待机期残留的误敲按键，防止 0ms 自动误授权全盘权限！
 			exitWatch.Pause()
 			term.Shared().DrainStale()
 			defer func() {
@@ -161,7 +182,7 @@ func RunRoleEndpointB(ctx context.Context, cfg RuntimePaths, audit *AuditLogger)
 			uiCard("远程协助进行中", cGreen, []string{
 				style(cGreen+cBold, "✓ 对端操作全程实时记录至本地审计日志"),
 				uiKV("审计日志", style(cDim, sanitizeSingleLine(audit.Path()))),
-				style(cYellow, "提示: 随时在此窗口输入 exit 回车，立即切断连接、清零子进程并撤销全部权限。"),
+				style(cYellow, "快捷指令: 输入 rollback 回滚本次改动或查历史记录 │ 输入 menu / exit 断开并返回主菜单"),
 			})
 		case "first_denied":
 			select {
@@ -169,7 +190,7 @@ func RunRoleEndpointB(ctx context.Context, cfg RuntimePaths, audit *AuditLogger)
 			default:
 			}
 		case "peer_dropped_before_consent":
-			uiLine(style(cYellow, "· 对端在确认完成前断开了连接，继续等待重新连接（输入 exit 可退出）..."))
+			uiLine(style(cYellow, "· 对端在确认完成前断开了连接，继续等待重新连接（输入 menu / exit 返回主菜单）..."))
 		case "reconnected":
 			if sess != nil {
 				uiLine(style(cGreen, "✓ 对端已自动重连恢复会话（"+sanitizeSingleLine(sess.TransportDesc())+"）"))
@@ -197,28 +218,115 @@ func RunRoleEndpointB(ctx context.Context, cfg RuntimePaths, audit *AuditLogger)
 		}
 	}()
 
-	select {
-	case <-firstDeniedCh:
-		ctrl.Close()
-		uiLine(style(cYellow, "你已拒绝本次连接，会话结束。"))
-		return nil
-	case aErr := <-acceptErrCh:
-		ctrl.Close()
-		if ctx.Err() != nil {
-			return nil
+	handleBInlineRollback := func() {
+		exitWatch.Pause()
+		term.Shared().DrainStale()
+
+		if !grantedOnce.Load() {
+			ans, pErr := promptText(runCtx, "当前尚无已建立的协助会话。是否退出等待并打开「历史会话回滚菜单」？[Y/n]")
+			if pErr == nil && !strings.EqualFold(ans, "n") && !strings.EqualFold(ans, "no") {
+				openHistoryRollback.Store(true)
+				userExited.Store(true)
+				stopRun()
+				return
+			}
+			if runCtx.Err() == nil {
+				exitWatch.Resume()
+			}
+			return
 		}
-		return aErr
-	case <-runCtx.Done():
-		ctrl.Close()
-		if userExited.Load() {
-			if grantedOnce.Load() {
-				uiLine(style(cGreen, "✓ 已切断远程协助并清理全部会话资源。"))
-				uiLine(style(cDim, "如需还原完整回滚会话改动，可在主菜单选择「4  B 端会话回滚恢复」。"))
+
+		uiBlank()
+		choice, cErr := promptChoice(runCtx, []string{
+			"1  回滚当前这一次协助会话改动并继续保持连接（自动启用新恢复点）",
+			"2  断开当前协助并进入历史回滚菜单（查看全部历史会话记录）",
+			"0  取消并返回协助监视",
+		}, 2)
+		if cErr != nil || choice == 0 {
+			if runCtx.Err() == nil {
+				exitWatch.Resume()
+			}
+			return
+		}
+		if choice == 2 {
+			openHistoryRollback.Store(true)
+			userExited.Store(true)
+			audit.Record("B", "manual_exit", "", "用户切换至历史回滚恢复菜单", true, nil)
+			stopRun()
+			return
+		}
+
+		detail, dErr := ctrl.CurrentRollbackPreview()
+		if dErr != nil {
+			uiLine(style(cRed, "✗ 无法获取当前会话回滚预览："+sanitizeSingleLine(dErr.Error())))
+			if runCtx.Err() == nil {
+				exitWatch.Resume()
+			}
+			return
+		}
+		if len(detail.Changes) == 0 && detail.Info.OpCount == 0 {
+			uiLine(style(cDim, "当前这一次会话尚未产生文件改动，无需回滚。"))
+			if runCtx.Err() == nil {
+				exitWatch.Resume()
+			}
+			return
+		}
+		renderRollbackDetailCard("B 端在线回滚预览（仅当前会话）", detail)
+		uiBlank()
+		promptMsg := "确认回滚当前会话改动并开启新恢复点吗？（输入 YES 安全还原，其他取消）"
+		if detail.Info.BackupMode == BackupModeDeepTx || detail.Info.BackupMode == BackupModeMicro {
+			promptMsg = "确认回滚当前会话改动并开启新恢复点吗？（输入 YES 安全还原；强制覆盖输入 FORCE；其他取消）"
+		}
+		confirm, pErr := promptText(runCtx, promptMsg)
+		if pErr == nil {
+			isYes := strings.EqualFold(confirm, "YES")
+			isForce := (detail.Info.BackupMode == BackupModeDeepTx || detail.Info.BackupMode == BackupModeMicro) && strings.EqualFold(confirm, "FORCE")
+			if isYes || isForce {
+				rep, rErr := ctrl.RollbackCurrentSession("B", isForce)
+				if rErr != nil {
+					uiLine(style(cRed, "✗ 在线回滚失败："+sanitizeSingleLine(rErr.Error())))
+				} else {
+					uiLine(style(cGreen+cBold, "✓ "+sanitizeSingleLine(rep.Message)))
+				}
 			} else {
-				uiLine(style(cYellow, "已取消等待，临时密钥已销毁。"))
+				uiLine(style(cDim, "已取消在线回滚，继续当前协助会话。"))
 			}
 		}
-		return nil
+		if runCtx.Err() == nil {
+			exitWatch.Resume()
+		}
+	}
+
+	for {
+		select {
+		case <-rollbackReqCh:
+			handleBInlineRollback()
+		case <-firstDeniedCh:
+			ctrl.Close()
+			uiLine(style(cYellow, "你已拒绝本次连接，返回主菜单。"))
+			return nil
+		case aErr := <-acceptErrCh:
+			ctrl.Close()
+			if ctx.Err() != nil {
+				return nil
+			}
+			return aErr
+		case <-runCtx.Done():
+			ctrl.Close()
+			if openHistoryRollback.Load() {
+				uiLine(style(cGreen, "✓ 已断开远程协助，正在进入历史会话回滚菜单..."))
+				return runRollbackMenuLocked(ctx, cfg.WorkDir, audit)
+			}
+			if userExited.Load() {
+				if grantedOnce.Load() {
+					uiLine(style(cGreen, "✓ 已切断远程协助并清理全部会话资源。"))
+					uiLine(style(cDim, "如需查看历史恢复记录，可在主菜单选择「4  B 端会话回滚恢复」。"))
+				} else {
+					uiLine(style(cYellow, "已取消等待，临时密钥已销毁。"))
+				}
+			}
+			return nil
+		}
 	}
 }
 

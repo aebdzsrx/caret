@@ -21,16 +21,29 @@ import (
 	"time"
 )
 
+const (
+	SessionSourceRemoteB = "remote_b"
+	SessionSourceLocalAI = "local_ai"
+
+	SessionStatusActive     = "active"
+	SessionStatusClosed     = "closed"
+	SessionStatusAborted    = "aborted"
+	SessionStatusRolledBack = "rolled_back"
+)
+
 type rollbackSessionInfo struct {
-	ID             string    `json:"id"`
-	BackupMode     string    `json:"backup_mode,omitempty"`
-	Scope          string    `json:"scope"`
-	Created        time.Time `json:"created"`
-	RootID         string    `json:"root_id,omitempty"`
-	OpCount        int       `json:"op_count,omitempty"`
-	ProtectedFiles int       `json:"protected_files,omitempty"`
-	BackupBytes    int64     `json:"backup_bytes,omitempty"`
-	ExecCount      int       `json:"exec_count,omitempty"`
+	ID             string     `json:"id"`
+	BackupMode     string     `json:"backup_mode,omitempty"`
+	Source         string     `json:"source,omitempty"`
+	Scope          string     `json:"scope"`
+	Created        time.Time  `json:"created"`
+	ClosedAt       *time.Time `json:"closed_at,omitempty"`
+	Status         string     `json:"status,omitempty"`
+	RootID         string     `json:"root_id,omitempty"`
+	OpCount        int        `json:"op_count,omitempty"`
+	ProtectedFiles int        `json:"protected_files,omitempty"`
+	BackupBytes    int64      `json:"backup_bytes,omitempty"`
+	ExecCount      int        `json:"exec_count,omitempty"`
 }
 
 type rollbackSession struct {
@@ -127,8 +140,10 @@ func newRollbackSession(workDir string, box *FSBox) (*rollbackSession, error) {
 	info := rollbackSessionInfo{
 		ID:         filepath.Base(dir),
 		BackupMode: BackupModeFolderFull,
+		Source:     SessionSourceRemoteB,
 		Scope:      scope,
 		Created:    time.Now().UTC(),
+		Status:     SessionStatusActive,
 		RootID:     rootID,
 	}
 	if err = os.Mkdir(filepath.Join(dir, "originals"), 0700); err != nil {
@@ -141,6 +156,55 @@ func newRollbackSession(workDir string, box *FSBox) (*rollbackSession, error) {
 		return nil, err
 	}
 	return &rollbackSession{info: info, dir: dir, box: box}, nil
+}
+
+func (s *rollbackSession) SetSource(source string) {
+	if s == nil {
+		return
+	}
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.info.Source = source
+	if s.dir != "" {
+		_ = writeRollbackJSON(filepath.Join(s.dir, "session.json"), s.info)
+	}
+}
+
+func (s *rollbackSession) FinalizeSession(status string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.info.Status == SessionStatusRolledBack {
+		return
+	}
+	now := time.Now().UTC()
+	if strings.TrimSpace(status) == "" {
+		status = SessionStatusClosed
+	}
+	s.info.ClosedAt = &now
+	s.info.Status = status
+	if s.dir != "" {
+		_ = writeRollbackJSON(filepath.Join(s.dir, "session.json"), s.info)
+	}
+}
+
+func updateRollbackSessionMeta(sessionDir string, mutate func(*rollbackSessionInfo)) error {
+	if strings.TrimSpace(sessionDir) == "" || mutate == nil {
+		return nil
+	}
+	metaPath := filepath.Join(sessionDir, "session.json")
+	info, err := readRollbackJSON[rollbackSessionInfo](metaPath)
+	if err != nil {
+		return err
+	}
+	mutate(&info)
+	return writeRollbackJSON(metaPath, info)
 }
 
 func (s *rollbackSession) apply(action string, paths []string, mutate func() error) error {
@@ -600,6 +664,13 @@ func restoreRollbackSessionWithForce(workDir, id string, force bool) error {
 	if err := writeRollbackJSON(filepath.Join(dir, "restored.json"), time.Now().UTC()); err != nil {
 		return err
 	}
+	_ = updateRollbackSessionMeta(dir, func(meta *rollbackSessionInfo) {
+		now := time.Now().UTC()
+		if meta.ClosedAt == nil {
+			meta.ClosedAt = &now
+		}
+		meta.Status = SessionStatusRolledBack
+	})
 	_ = os.Remove(filepath.Join(dir, "restore-plan.json"))
 	return nil
 }

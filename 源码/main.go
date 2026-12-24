@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"remoteassist/internal/term"
 )
 
 type RuntimePaths struct {
@@ -74,6 +76,10 @@ func main() {
 	var runSelfCheck bool
 	var runMCPStdio bool
 	var aiFlag aiCLIFlag
+	var resumeID string
+	var cancelTransfer bool
+	flag.StringVar(&resumeID, "resume-transfer", "", "仅恢复本机已授权的单文件托管")
+	flag.BoolVar(&cancelTransfer, "cancel-transfer", false, "解除本机托管并清理登录项")
 
 	flag.StringVar(&workDirFlag, "workdir", "", "指定本地独立运行与日志文件夹路径")
 	flag.StringVar(&relayURL, "relay", ResolveEffectiveRelayURL(""), "指定通用 HTTPS/WS 自建中继地址")
@@ -94,6 +100,27 @@ func main() {
 	paths := resolveRuntimePaths(workDirFlag)
 	paths.RelayURL = ResolveEffectiveRelayURL(relayURL)
 
+	if resumeID != "" || cancelTransfer {
+		store, err := localLeaseStore(paths.WorkDir)
+		if err == nil {
+			if cancelTransfer {
+				err = store.uninstall()
+			} else {
+				audit, _ := OpenAuditLogger(paths.LogsDir, "Transfer", nil)
+				restore := term.EnableLineEditing()
+				err = store.resume(ctx, paths, audit, resumeID)
+				restore()
+				if audit != nil {
+					audit.Close()
+				}
+			}
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "临时托管：", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if runMCPStdio {
 		if err := RunMCPStdioBridge(ctx, paths); err != nil && !errors.Is(err, context.Canceled) {
 			fmt.Fprintf(os.Stderr, "MCP stdio 桥接退出：%v\n", err)
@@ -125,6 +152,12 @@ func main() {
 	}
 	defer audit.Close()
 
+	restoreInput := term.EnableLineEditing()
+	defer restoreInput()
+
+	if s, e := localLeaseStore(paths.WorkDir); e == nil {
+		s.prune()
+	}
 	go PrewarmPortableCloudflared(ctx, paths.ToolsDir)
 
 	for {
@@ -133,12 +166,13 @@ func main() {
 		}
 		printMainBanner(paths.WorkDir, audit.Path(), paths.RelayURL)
 		choice, err := promptChoice(ctx, []string{
-			style(cBold+cCyan, "1") + "  我是操控者（A）      " + style(cDim, "输入对方 16 位短密钥 · 文件管理 / 远程命令 / 本机 AI & MCP 接口"),
-			style(cBold+cGreen, "2") + "  我是被操控者（B）    " + style(cDim, "生成临时配对短密钥 · 连接时由我亲自选定目录范围与回滚保护"),
-			style(cBold+cMag, "3") + "  大文件弱网传输专线   " + style(cDim, "多窗口分块 SHA-256 校验 · 位图断点续传 · 断网自动重连"),
-			style(cBold+cYellow, "4") + "  B 端会话回滚恢复     " + style(cDim, "查看本机历史协助记录并一键还原完整回滚会话改动"),
+			style(cBold+cCyan, "1") + "  我是操控者（A）      " + style(cDim, "输入对方 16 位短密钥 · 文件管理 / 远程命令 / 在线回滚 / AI & MCP"),
+			style(cBold+cGreen, "2") + "  我是被操控者（B）    " + style(cDim, "生成临时配对短密钥 · 亲自授权目录与回滚 · 支持随时 rollback"),
+			style(cBold+cMag, "3") + "  大文件弱网传输专线   " + style(cDim, "断网重连 · 可选三小时登录续传 · SHA-256 校验"),
+			style(cBold+cYellow, "4") + "  B 端会话回滚恢复     " + style(cDim, "按起止时间与变更明细核对历史会话，精准隔离一键还原"),
+			style(cBold+cBlue, "5") + "  本机 AI 应急助手     " + style(cDim, "无 A 端独行应急 · 本地模型 / 外部 API · 静默排查仅展清晰总结"),
 			style(cDim, "0") + "  退出程序             " + style(cDim, "（用完如需彻底移除组件与临时目录，运行一键清理卸载脚本）"),
-		}, 4)
+		}, 5)
 		if err != nil || choice == 0 {
 			uiBlank()
 			uiLine(style(cDim, "已安全退出。本地审计日志: "+audit.Path()))
@@ -155,6 +189,8 @@ func main() {
 			runErr = RunRoleLargeTransfer(ctx, paths, audit)
 		case 4:
 			runErr = runRollbackMenu(ctx, paths.WorkDir, audit)
+		case 5:
+			runErr = RunRoleLocalAI(ctx, paths, audit)
 		}
 		if runErr != nil && ctx.Err() == nil {
 			uiLine(style(cRed, "✗ 运行提示："+sanitizeSingleLine(runErr.Error())))

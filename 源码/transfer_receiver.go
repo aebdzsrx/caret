@@ -134,6 +134,7 @@ type activeReceiveJob struct {
 	lastActive     time.Time
 	lastEventLog   time.Time
 	lastEventStep  int
+	lastEventBytes int64
 	inFlightWrites int
 	committing     bool
 	aborted        bool
@@ -186,17 +187,19 @@ type completedReceiveJob struct {
 
 // TransferReceiver 管理接收端所有正在进行或待断点恢复的大文件落盘任务，全流程运行在 *os.Root 内核沙箱内，并内置断线与空闲句柄自回收。
 type TransferReceiver struct {
-	mu        sync.Mutex
-	box       *FSBox
-	audit     *AuditLogger
-	jobs      map[[16]byte]*activeReceiveJob
-	watched   map[*MuxSession]bool
-	backedUp  map[string]bool
-	recent    []completedReceiveJob
-	closed    bool
-	closeCh   chan struct{}
-	closeOnce sync.Once
-	onEvent   func(string)
+	consoleProgress bool
+	leaseOnly       bool // 托管任务只允许原子新建，绝不替换本地同名文件。
+	mu              sync.Mutex
+	box             *FSBox
+	audit           *AuditLogger
+	jobs            map[[16]byte]*activeReceiveJob
+	watched         map[*MuxSession]bool
+	backedUp        map[string]bool
+	recent          []completedReceiveJob
+	closed          bool
+	closeCh         chan struct{}
+	closeOnce       sync.Once
+	onEvent         func(string)
 }
 
 func NewTransferReceiver(box *FSBox, audit *AuditLogger, onEvent func(string)) *TransferReceiver {
@@ -696,6 +699,12 @@ func (r *TransferReceiver) startJobLocked(
 					blockSize = pm.BlockSize
 					totalChunks = pm.TotalChunks
 					bitmap = pm.Bitmap
+					// 只认可临时文件实际长度能覆盖的分块。
+					for i := uint32(0); i < totalChunks; i++ {
+						if int64(i)*int64(blockSize)+chunkLenAt(req.FileSize, blockSize, i) > st.Size() {
+							clearBit(bitmap, i)
+						}
+					}
 					matchedHistory = true
 				}
 			}
@@ -711,7 +720,9 @@ func (r *TransferReceiver) startJobLocked(
 			externalPart = pf.Name()
 		}
 	} else {
-		if fi, lErr := root.Lstat(relPart); lErr == nil && !fi.Mode().IsRegular() {
+		if fi, lErr := root.Lstat(relPart); r.leaseOnly && !matchedHistory && lErr == nil && fi.Size() > 0 {
+			return TransferInitReply{}, errors.New("已有不同任务的同名断点，已保留，请另选接收目录")
+		} else if lErr == nil && !fi.Mode().IsRegular() {
 			return TransferInitReply{}, errors.New("临时分块文件路径存在异常非普通文件")
 		}
 		openFlags := os.O_CREATE | os.O_RDWR
@@ -766,8 +777,12 @@ func (r *TransferReceiver) startJobLocked(
 		lastEventStep: initStep,
 		abortCh:       make(chan struct{}),
 	}
+	job.lastEventBytes = job.receivedBytes()
 	job.writeCond = sync.NewCond(&job.mu)
-	_ = job.saveMetaLocked()
+	if err := job.saveMetaLocked(); err != nil {
+		_ = pf.Close()
+		return TransferInitReply{}, fmt.Errorf("无法建立传输断点：%w", err)
+	}
 	r.jobs[req.TransferID] = job
 
 	return TransferInitReply{
@@ -868,7 +883,17 @@ func (r *TransferReceiver) HandleChunk(cf ChunkFrame) ChunkAck {
 	now := time.Now()
 	job.lastActive = now
 
-	if r.onEvent != nil && job.fileSize >= 8<<20 && job.totalChunks > 0 && job.doneChunks < job.totalChunks {
+	if r.consoleProgress && r.onEvent != nil {
+		elapsed := now.Sub(job.lastEventLog)
+		if job.doneChunks == job.totalChunks && job.lastEventBytes != job.fileSize {
+			milestoneMsg = "分块收齐，等待整文件校验：" + sanitizeSingleLine(filepath.Base(job.relFinal))
+			job.lastEventBytes = job.fileSize
+		} else if elapsed >= 3*time.Second && job.doneChunks < job.totalChunks {
+			n := job.receivedBytes()
+			milestoneMsg = transferLine("接收 "+filepath.Base(job.relFinal), n, job.fileSize, float64(n-job.lastEventBytes)/elapsed.Seconds())
+			job.lastEventLog, job.lastEventBytes = now, n
+		}
+	} else if r.onEvent != nil && job.fileSize >= 8<<20 && job.totalChunks > 0 && job.doneChunks < job.totalChunks {
 		step := int((uint64(job.doneChunks) * 5) / uint64(job.totalChunks))
 		if step > job.lastEventStep && now.Sub(job.lastEventLog) >= 3*time.Second {
 			job.lastEventStep = step
@@ -887,7 +912,12 @@ func (r *TransferReceiver) HandleChunk(cf ChunkFrame) ChunkAck {
 				return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "磁盘同步失败，请重试该分块：" + syncErr.Error()}
 			}
 		}
-		_ = job.saveMetaLocked()
+		if err := job.saveMetaLocked(); err != nil {
+			clearBit(job.bitmap, cf.Index)
+			job.doneChunks--
+			job.mu.Unlock()
+			return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, Error: "无法保存续传进度：" + err.Error()}
+		}
 		job.chunksSinceS = 0
 		job.lastSave = now
 	}
@@ -954,7 +984,11 @@ func (r *TransferReceiver) HandleCommitWithContext(ctx context.Context, sess *Mu
 	if sess != nil {
 		sessDone = sess.Done()
 	}
-	actualHex, verifyErr := hashPartFileInterruptible(ctx, sessDone, abortCh, r.closeCh, partFile, fileSize)
+	var emit func(string)
+	if r.consoleProgress {
+		emit = r.onEvent
+	}
+	actualHex, verifyErr := hashPartFileInterruptible(ctx, sessDone, abortCh, r.closeCh, partFile, fileSize, emit)
 
 	job.mu.Lock()
 	job.committing = false
@@ -992,6 +1026,8 @@ func (r *TransferReceiver) HandleCommitWithContext(ctx context.Context, sess *Mu
 		var relBak string
 		if job.externalPart != "" {
 			info, closeErr = r.box.commitStagedRollbackUpload(ctx, sessDone, job, actualHex)
+		} else if r.leaseOnly {
+			info, closeErr = commitProjectFile(ctx, sessDone, job.root, job.relPart, job.relFinal, 0600, transferTargetMissing, actualHex)
 		} else if job.targetSHA != "" || r.box != nil {
 			// 通过 FSBox 两级路径协调锁原子替换落盘，防止与并发 Edit/Delete/Move 踩踏
 			relBak, info, closeErr = r.box.commitReceivedPart(ctx, sessDone, job.root, job.destVirtPath, job.relPart, job.relFinal, job.fileMode, job.targetSHA, actualHex, preserveExistingBak)
@@ -1087,7 +1123,7 @@ func hashPartFileInterruptible(
 	abortCh <-chan struct{},
 	closeCh <-chan struct{},
 	pf *os.File,
-	size int64,
+	size int64, emit func(string),
 ) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1110,7 +1146,7 @@ func hashPartFileInterruptible(
 		sessionDone: sessDone,
 		abortCh:     abortCh,
 		closeCh:     closeCh,
-		source:      io.LimitReader(pf, size),
+		source:      withHashProgress(io.LimitReader(pf, size), size, "接收校验 SHA-256", emit),
 	}); err != nil {
 		return "", err
 	}
@@ -1299,7 +1335,17 @@ func (j *activeReceiveJob) saveMetaLocked() error {
 		return err
 	}
 	tmp := j.relMeta + ".tmp"
-	if err := j.root.WriteFile(tmp, raw, 0600); err != nil {
+	file, err := j.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err = file.Write(raw); err == nil {
+		err = file.Sync()
+	}
+	if e := file.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
 		return err
 	}
 	return j.root.Rename(tmp, j.relMeta)
@@ -1356,4 +1402,53 @@ func countBitmapOnes(bm []byte, total uint32) uint32 {
 
 func stringsEqualFoldHex(a, b string) bool {
 	return a != "" && len(a) == len(b) && strings.EqualFold(a, b)
+}
+
+// 持有 job.mu 或尚未发布任务时调用。最后一块可能先到，不能按整块计算。
+func (j *activeReceiveJob) receivedBytes() int64 {
+	b := int64(j.blockSize)
+	n := int64(j.doneChunks) * b
+	if j.totalChunks > 0 && hasBit(j.bitmap, j.totalChunks-1) {
+		n -= int64(j.totalChunks)*b - j.fileSize
+	}
+	return n
+}
+
+func transferLine(label string, n, total int64, bps float64) string {
+	pct := 0.0
+	if total > 0 {
+		pct = float64(n) * 100 / float64(total)
+	}
+	eta := "--:--"
+	if bps >= 1 {
+		eta = formatETA(int(float64(total-n) / bps))
+	}
+	return fmt.Sprintf("%s  %.2f%%  %s / %s  %s/s  剩余约 %s", sanitizeSingleLine(label), pct, FormatBytes(n), FormatBytes(total), FormatBytes(int64(bps)), eta)
+}
+
+type hashProgressReader struct {
+	io.Reader
+	total, n, last int64
+	at             time.Time
+	label          string
+	emit           func(string)
+}
+
+func withHashProgress(r io.Reader, size int64, label string, emit func(string)) io.Reader {
+	if emit == nil || size < 8<<20 {
+		return r
+	}
+	emit(label + " · " + FormatBytes(size))
+	return &hashProgressReader{Reader: r, total: size, at: time.Now(), label: label, emit: emit}
+}
+func (p *hashProgressReader) Read(buf []byte) (int, error) {
+	n, err := p.Reader.Read(buf)
+	p.n += int64(n)
+	if n > 0 && (p.n == p.total || time.Since(p.at) >= 3*time.Second) {
+		now := time.Now()
+		speed := float64(p.n-p.last) / max(now.Sub(p.at).Seconds(), 0.001)
+		p.emit(transferLine(p.label, p.n, p.total, speed))
+		p.at, p.last = now, p.n
+	}
+	return n, err
 }

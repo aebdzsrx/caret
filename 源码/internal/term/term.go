@@ -14,10 +14,11 @@ import (
 // 1. 杜绝后台 exit 监听协程与前台主菜单/权限弹窗并发争抢 <-c.lines 导致的随机吞字；
 // 2. 提供 DrainStale() 在弹出安全授权门禁前排空待机期误敲的残留按键，防止 0ms 自动误授权。
 type Console struct {
-	lines      chan lineResult
-	promptMu   sync.Mutex
-	stickyMu   sync.Mutex
-	stickyErr  error
+	tty       terminalEditor
+	lines     chan lineResult
+	promptMu  sync.Mutex
+	stickyMu  sync.Mutex
+	stickyErr error
 }
 
 type lineResult struct {
@@ -25,7 +26,13 @@ type lineResult struct {
 	err  error
 }
 
+type terminalEditor interface {
+	prompt(context.Context, string) (string, error)
+	drain()
+}
+
 var (
+	openEditor    func() terminalEditor
 	globalConsole *Console
 	consoleOnce   sync.Once
 )
@@ -33,6 +40,12 @@ var (
 func Shared() *Console {
 	consoleOnce.Do(func() {
 		enableANSIColors()
+		if openEditor != nil {
+			if editor := openEditor(); editor != nil {
+				globalConsole = &Console{tty: editor}
+				return
+			}
+		}
 		globalConsole = NewFromReader(os.Stdin)
 	})
 	return globalConsole
@@ -51,17 +64,32 @@ func (c *Console) readerLoop(r io.Reader) {
 	scanner := bufio.NewReaderSize(r, 4096)
 	for {
 		line, err := scanner.ReadString('\n')
+		if len(line) > 0 {
+			c.lines <- lineResult{text: applyBackspaces(strings.TrimRight(line, "\r\n"))}
+		}
 		if err != nil {
-			if len(line) > 0 {
-				trimmed := strings.TrimRight(line, "\r\n")
-				c.lines <- lineResult{text: trimmed}
-			}
 			c.lines <- lineResult{err: err}
 			return
 		}
-		trimmed := strings.TrimRight(line, "\r\n")
-		c.lines <- lineResult{text: trimmed}
 	}
+}
+
+// 部分终端将退格原样交给程序。只处理实际 BS/DEL，保留用户键入的字面量 ^H。
+func applyBackspaces(line string) string {
+	if !strings.ContainsAny(line, "\b\x7f") {
+		return line
+	}
+	out := make([]rune, 0, len(line))
+	for _, r := range line {
+		if r == '\b' || r == '\x7f' {
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+			continue
+		}
+		out = append(out, r)
+	}
+	return string(out)
 }
 
 func (c *Console) getStickyErr() error {
@@ -89,6 +117,10 @@ func (c *Console) DrainStale() {
 	}
 	c.promptMu.Lock()
 	defer c.promptMu.Unlock()
+	if c.tty != nil {
+		c.tty.drain()
+		return
+	}
 
 	for {
 		select {
@@ -125,6 +157,9 @@ func (c *Console) Prompt(ctx context.Context, prompt string) (string, error) {
 		return "", sErr
 	}
 
+	if c.tty != nil {
+		return c.tty.prompt(ctx, prompt)
+	}
 	if prompt != "" {
 		_, _ = fmt.Fprint(os.Stdout, prompt)
 	}

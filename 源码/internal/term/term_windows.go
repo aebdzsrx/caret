@@ -27,3 +27,27 @@ func enableANSIColors() {
 		}
 	}
 }
+
+// EnableLineEditing 在启动输入协程前恢复控制台原生行编辑。管道不改模式。
+func EnableLineEditing() func() {
+	const (
+		processedInput       = 0x0001
+		lineInput            = 0x0002
+		echoInput            = 0x0004
+		virtualTerminalInput = 0x0200
+	)
+	h := syscall.Handle(os.Stdin.Fd())
+	var old uint32
+	if syscall.GetConsoleMode(h, &old) != nil {
+		return func() {}
+	}
+	mode := (old | processedInput | lineInput | echoInput) &^ virtualTerminalInput
+	if mode == old {
+		return func() {}
+	}
+	set := syscall.NewLazyDLL("kernel32.dll").NewProc("SetConsoleMode")
+	if ok, _, _ := set.Call(uintptr(h), uintptr(mode)); ok == 0 {
+		return func() {}
+	}
+	return func() { set.Call(uintptr(h), uintptr(old)) }
+}

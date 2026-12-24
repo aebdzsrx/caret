@@ -59,3 +59,24 @@ func TestConsoleReadsTrailingLineWithoutNewline(t *testing.T) {
 		t.Fatalf("expected EOF on second read, got %v", err)
 	}
 }
+
+func TestConsoleBackspace(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"24\b\r\n", "2"},
+		{"https://api.deepseek.com/usage\b\b\b\b\bv1\n", "https://api.deepseek.com/v1"},
+		{"\b\x7f中😀\x7f文\b国\n", "中国"},
+		{"a\b\b\n", ""},
+		{"abc^H^?\n", "abc^H^?"},
+		{strings.Repeat("a", 4095) + "界\bX", strings.Repeat("a", 4095) + "X"},
+		{"尾字\x7f", "尾"},
+	} {
+		c := NewFromReader(strings.NewReader(tc.input))
+		got, err := c.Prompt(context.Background(), "")
+		if err != nil || got != tc.want {
+			t.Fatalf("got %q, %v; want %q", got, err, tc.want)
+		}
+		if _, err := c.Prompt(context.Background(), ""); err != io.EOF {
+			t.Fatal(err)
+		}
+	}
+}

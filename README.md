@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/aebdzsrx/caret/releases/tag/v0.9.0"><img src="docs/brand/release.png" width="115" alt="版本 v0.9.0"></a>
+  <a href="https://github.com/aebdzsrx/caret/releases/tag/v1.0.0"><img src="docs/brand/release.png" width="115" alt="版本 v1.0.0"></a>
   <a href="源码/go.mod"><img src="docs/brand/go.png" width="82" alt="Go 1.25"></a>
   <img src="docs/brand/os.png" width="151" alt="Windows 和 Linux">
   <img src="docs/brand/arch.png" width="151" alt="amd64 和 arm64">
@@ -11,7 +11,9 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/aebdzsrx/caret/releases/download/v0.9.0/caret-v0.9.0-full.zip">下载 v0.9.0 完整包</a></strong> · <a href="使用说明与接手文档.md">使用指南</a> · <a href="AI接入/AI接入速查卡_给AI看.md">AI 接入</a> · <a href="0.9.0-更新说明.md">更新说明</a> · <a href="源码/">源码</a>
+  <strong><a href="https://github.com/aebdzsrx/caret/releases/download/v1.0.0/caret-v1.0.0-windows.zip">Windows 客户版</a> · <a href="https://github.com/aebdzsrx/caret/releases/download/v1.0.0/caret-v1.0.0-linux.zip">Linux 客户版</a> · <a href="https://github.com/aebdzsrx/caret/releases/download/v1.0.0/caret-v1.0.0-full.zip">开发者完整版</a></strong>
+  <br>
+  <a href="使用说明与接手文档.md">使用指南</a> · <a href="AI接入/AI接入速查卡_给AI看.md">AI 接入</a> · <a href="1.0.0-更新说明.md">更新说明</a> · <a href="源码/">源码</a>
 </p>
 
 **caret 是一款面向开发者的临时终端远程协助工具。** 同事的项目在他电脑上跑不起来？他可以只开放项目目录，你在自己的电脑上查日志、用熟悉的编辑器改配置，再把改动传回去。双方无需共享桌面，也不用提前配置 SSH。
@@ -20,11 +22,19 @@
 
 开发：**wzx**　｜　测试：**cris谢**
 
+## v1.0.0 新功能
+
+- **一台电脑也能排障。** 在主菜单选 `5`，连接本机、内网模型或外部 API，无需另一台电脑配对。建议先用只读模式查原因；只改一个项目时，用 `mode 4` 限定目录。外部模型会收到问题、提示词和工具结果，保存在配置文件中的密钥为明文。
+- **回滚后继续协助。** 双方都能输入 `rb` 预览当前恢复点中的改动。回滚成功后，连接保持，新修改记入新的恢复点。A 端不能强制覆盖外部改动，也不能访问 B 端的历史恢复点。B 端从主菜单 `4` 恢复旧记录时，如果后续会话改过相同路径，会看到重叠提醒。
+- **可选三小时单文件托管。** 主菜单选 `3`，双方选择托管且接收方确认后，授权仅限该文件，关机也计时。支持的环境会创建临时用户登录项，方便重新登录后续传，不会恢复远程控制。普通传输不添加登录项。卸载前请先解除托管。
+
+[完整更新说明](1.0.0-更新说明.md) · [与 v0.9.0 对比](https://github.com/aebdzsrx/caret/compare/v0.9.0...v1.0.0)
+
 ## 第一次远程协助
 
-双方下载并解压 [完整包](https://github.com/aebdzsrx/caret/releases/download/v0.9.0/caret-v0.9.0-full.zip)，无需安装 Go。GitHub 自动生成的 Source code 压缩包不含预编译程序。启动后看到的 `remote-assist` 是客户端的程序名。
+双方按各自系统下载客户版，解压到新目录，无需安装 Go。需要源码、测试或自建中转程序时，下载开发者完整版。GitHub 自动生成的 Source code 压缩包不含预编译程序。启动后看到的 `remote-assist` 是客户端的程序名。
 
-1. **两边启动同一个客户端。** 使用完整包时，Windows 运行 `assist-windows.bat`，Linux 运行 `sh assist-linux.sh`。需要帮助的人选 B，提供帮助的人选 A。
+1. **两边分别启动。** Windows 运行 `assist-windows.bat`，Linux 运行 `sh assist-linux.sh`。需要帮助的人选 B，提供帮助的人选 A。
 2. **由 B 端决定开放范围。** A 端输入 B 端提供的 16 位临时配对码。首次接入仍需 B 端当场确认。只改项目文件时，选「指定目录 · 全量备份」即可，这个模式不允许远程执行命令。
 3. **A 端在本机排查和编辑。** 用 `tail` 查看日志末尾，`grep` 搜索关键字。改一份配置用 `edit`，需要跨文件定位问题时用 `project` 拉取项目副本。
 4. **确认结果，结束会话。** B 端可以输入 `exit` 终止协助。需要恢复时，可在 B 端主菜单按会话查看并还原已备份的改动。清理运行目录前，请先确认不再需要恢复记录、接收文件和本地项目副本。
@@ -60,7 +70,7 @@
 - **只传大文件：** 主菜单提供独立收发模式。接收方指定保存目录，无需开放远程浏览或命令权限。支持分块校验、断线重连和断点续传。
 - **运行环境：** Go 核心仅使用标准库。完整包提供预编译客户端，无需预装 Go。单脚本自举可能下载 Go 工具链，公网隧道组件 `cloudflared` 也可能在启动时下载。
 
-主要运行数据默认放在 `assist-local/`。如果用 `attach-ai.ps1` 注册过 MCP，还需单独移除写入 AI 客户端的配置。
+主要运行数据默认放在 `assist-local/`。单文件托管的授权记录另存于当前用户配置目录下的 `RemoteAssist-Transfers/`，请勿转发。如果用 `attach-ai.ps1` 注册过 MCP，还需单独移除写入 AI 客户端的配置。
 
 ## 从源码验证
 
@@ -72,12 +82,4 @@ go test -count=1 ./...
 go run . --version
 ```
 
-启动脚本内嵌的是发布时的源码快照，并不会动态读取 `源码/` 下的本地修改。开发时请直接从 Go 模块运行。完整包内的 `SHA256SUMS.txt` 用于核对六个程序、三个脚本和更新说明；Release 另附整个 ZIP 的 SHA-256 校验文件。
-
-## v0.9.0 更新亮点
-
-- **回传失败，改动还在。** 退出 `edit` 时，如果本地修改没有确认同步成功，caret 会保留副本并提示路径。清理 `assist-local/` 前请先取走副本。
-- **回滚时再次检查文件。** 即使选择 `FORCE`，恢复期间发现文件又被修改，也会停止后续操作。已恢复的文件不会自动撤销。
-- **AI 编辑区分漏填和删除。** `edit_file` 拒绝缺失或为 `null` 的 `replacement`，只有显式传入空字符串才会删除匹配文本。
-
-[查看完整更新说明](0.9.0-更新说明.md) · [比较 v0.7.0 与 v0.9.0](https://github.com/aebdzsrx/caret/compare/v0.7.0...v0.9.0)
+启动脚本内嵌的是发布时的源码快照，并不会动态读取 `源码/` 下的本地修改。开发时请直接从 Go 模块运行。各包内的 `SHA256SUMS.txt` 可校验解压后的文件；Release 另附三个 ZIP 的 SHA-256 清单。
