@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	AppVersion = "1.0.0"
+	AppVersion = "1.1.0"
 
 	cReset  = "\x1b[0m"
 	cBold   = "\x1b[1m"

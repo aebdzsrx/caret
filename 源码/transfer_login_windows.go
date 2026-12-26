@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -23,12 +24,16 @@ func installLeaseLogin(path, id, work string) error {
 	if _, err = os.Stat(filepath.Dir(path)); err != nil {
 		return errors.New("当前用户的启动目录不可用，可选择普通传输")
 	}
-	ps := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	ps := filepath.Join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, ps, "-NoProfile", "-NonInteractive", "-Command",
-		"$ErrorActionPreference='Stop'; if([Environment]::GetFolderPath('Startup') -ne [IO.Path]::GetDirectoryName($env:RA_LINK)){throw 'Startup folder redirected'}; $link=(New-Object -ComObject WScript.Shell).CreateShortcut($env:RA_LINK); $link.TargetPath=$env:RA_PROGRAM; $link.Arguments='--workdir '+[char]34+$env:RA_WORK+[char]34+' --resume-transfer='+$env:RA_JOB; $link.Description='Remote Assist - single file transfer (3h)'; $link.Save()")
-	cmd.Env = append(os.Environ(), "RA_LINK="+path, "RA_PROGRAM="+exe, "RA_JOB="+id, "RA_WORK="+work)
+		"$ErrorActionPreference='Stop'; if([Environment]::GetFolderPath('Startup') -ne [IO.Path]::GetDirectoryName($env:RA_LINK)){throw 'Startup folder redirected'}; $w=$env:RA_WORK.TrimEnd('\\'); if($w -match '^[A-Za-z]:$'){$w+='\\\\'}; $link=(New-Object -ComObject WScript.Shell).CreateShortcut($env:RA_LINK); $link.TargetPath=$env:RA_PROGRAM; $link.Arguments='--workdir '+[char]34+$w+[char]34+' --resume-transfer='+$env:RA_JOB; $link.Description='Remote Assist - resilient transfer lease (3h)'; $link.Save()")
+	cmd.Env = append(os.Environ(), "RA_LINK="+path, "RA_PROGRAM="+exe, "RA_JOB="+id, "RA_WORK="+filepath.Clean(work))
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("无法建立用户登录快捷方式，可选择普通传输：%w", err)
 	}

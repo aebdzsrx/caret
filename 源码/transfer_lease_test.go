@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -29,7 +34,17 @@ func leaseFixture(t *testing.T) (fileLease, leaseStore, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	job := fileLease{leaseGrant{newRandomClientID(), k.Raw, time.Now().UTC()}, file, true, path, work}
+	job := fileLease{
+		leaseGrant: leaseGrant{
+			ID:      newRandomClientID(),
+			Key:     k.Raw,
+			Created: time.Now().UTC(),
+		},
+		File: file,
+		Send: true,
+		Path: path,
+		Work: work,
+	}
 	s := leaseStore{work, filepath.Join(work, "private", "task.json"), filepath.Join(work, "login"), func(p, id, work string) error { return os.WriteFile(p, []byte(id), 0600) }}
 	return job, s, data
 }
@@ -450,5 +465,185 @@ func TestLeaseProgress(t *testing.T) {
 	want, _ := hashDownloadFile(t.Context(), nil, bytes.NewReader(data))
 	if err != nil || got != want || len(lines) < 3 || !bytes.Contains([]byte(lines[len(lines)-1]), []byte("100.00%")) {
 		t.Fatal(lines, err)
+	}
+}
+
+func TestDirLeaseValidationAndRelayURL(t *testing.T) {
+	base := t.TempDir()
+	work := filepath.Join(base, "assist-local")
+	recvDir := filepath.Join(base, "received")
+	if err := os.MkdirAll(work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(recvDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	k, err := NewInviteKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sumA := sha256.Sum256([]byte("payload-a"))
+	sumEmpty := sha256.Sum256(nil)
+	validEntries := []leaseSyncEntry{
+		{RelPath: "bin/app.exe", Size: 9, SHA: hex.EncodeToString(sumA[:]), Mode: 0755, Policy: SyncPolicyOverwriteBackup},
+		{RelPath: "empty.txt", Size: 0, SHA: hex.EncodeToString(sumEmpty[:]), Mode: 0644, Policy: SyncPolicyCreateOnly},
+	}
+
+	now := time.Now().UTC()
+	dirJob := fileLease{
+		leaseGrant: leaseGrant{
+			ID:      newRandomClientID(),
+			Key:     k.Raw,
+			Created: now,
+		},
+		Send:     false,
+		Path:     recvDir,
+		Work:     work,
+		RelayURL: "https://relay.example.com",
+		IsDir:    true,
+		SyncID:   "sync-dirlease0001",
+		WrapRoot: true,
+		Files:    validEntries,
+	}
+	if !dirJob.valid(work, now) {
+		t.Fatal("expected valid dir lease to pass validation")
+	}
+
+	badCases := []struct {
+		name   string
+		mutate func(*fileLease)
+	}{
+		{
+			name:   "empty_files",
+			mutate: func(l *fileLease) { l.Files = nil },
+		},
+		{
+			name: "path_traversal",
+			mutate: func(l *fileLease) {
+				l.Files = []leaseSyncEntry{{RelPath: "../evil.txt", Size: 9, SHA: hex.EncodeToString(sumA[:]), Policy: SyncPolicyCreateOnly}}
+			},
+		},
+		{
+			name: "windows_backslash",
+			mutate: func(l *fileLease) {
+				l.Files = []leaseSyncEntry{{RelPath: `sub\a.txt`, Size: 9, SHA: hex.EncodeToString(sumA[:]), Policy: SyncPolicyCreateOnly}}
+			},
+		},
+		{
+			name: "negative_size",
+			mutate: func(l *fileLease) {
+				l.Files = []leaseSyncEntry{{RelPath: "a.txt", Size: -1, SHA: hex.EncodeToString(sumA[:]), Policy: SyncPolicyCreateOnly}}
+			},
+		},
+		{
+			name: "invalid_sha",
+			mutate: func(l *fileLease) {
+				l.Files = []leaseSyncEntry{{RelPath: "a.txt", Size: 9, SHA: "not-a-sha", Policy: SyncPolicyCreateOnly}}
+			},
+		},
+		{
+			name: "invalid_policy",
+			mutate: func(l *fileLease) {
+				l.Files = []leaseSyncEntry{{RelPath: "a.txt", Size: 9, SHA: hex.EncodeToString(sumA[:]), Policy: SyncPolicyOverwrite}}
+			},
+		},
+		{
+			name:   "relative_path",
+			mutate: func(l *fileLease) { l.Path = "relative-dir" },
+		},
+		{
+			name:   "expired",
+			mutate: func(l *fileLease) { l.Created = now.Add(-4 * time.Hour) },
+		},
+	}
+	for _, tc := range badCases {
+		cp := dirJob
+		cp.Files = append([]leaseSyncEntry(nil), dirJob.Files...)
+		tc.mutate(&cp)
+		if cp.valid(work, now) {
+			t.Fatalf("case %s unexpectedly validated", tc.name)
+		}
+	}
+
+	// 验证 RelayURL 持久化及 resume() 时在 cfg.RelayURL 为空时自动回填，非空时不覆盖
+	cfgDir := t.TempDir()
+	t.Setenv("APPDATA", cfgDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+
+	var hitRelay1 atomic.Bool
+	var gotPath1 atomic.Value
+	var cancel1 context.CancelFunc
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath1.Store(r.URL.Path)
+		hitRelay1.Store(true)
+		if cancel1 != nil {
+			cancel1()
+		}
+		http.Error(w, "test done", http.StatusServiceUnavailable)
+	}))
+	defer srv1.Close()
+
+	var hitRelay2 atomic.Bool
+	var cancel2 context.CancelFunc
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitRelay2.Store(true)
+		if cancel2 != nil {
+			cancel2()
+		}
+		http.Error(w, "test override done", http.StatusServiceUnavailable)
+	}))
+	defer srv2.Close()
+
+	dirJob.RelayURL = srv1.URL
+	store, err := localLeaseStore(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.install = func(_, _, _ string) error { return nil }
+	unlock, err := store.lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.save(dirJob); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+
+	gotLease, err := store.read()
+	if err != nil || !gotLease.IsDir || gotLease.RelayURL != srv1.URL || gotLease.SyncID != dirJob.SyncID || !gotLease.WrapRoot || len(gotLease.Files) != 2 {
+		t.Fatalf("persisted dir lease mismatch: %+v err=%v", gotLease, err)
+	}
+
+	ctx1, c1 := context.WithTimeout(t.Context(), 5*time.Second)
+	defer c1()
+	cancel1 = c1
+	err = store.resume(ctx1, RuntimePaths{WorkDir: work}, nil, dirJob.ID)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context canceled after relay hit, got %v", err)
+	}
+	if !hitRelay1.Load() {
+		t.Fatal("expected resume() to restore RelayURL from persisted lease")
+	}
+	p1, _ := gotPath1.Load().(string)
+	if !strings.HasPrefix(p1, "/relay/") || !strings.HasSuffix(p1, "/b") {
+		t.Fatalf("unexpected relay request path: %q", p1)
+	}
+
+	// 验证显式传入 cfg.RelayURL 时不会被旧 lease.RelayURL 覆盖
+	hitRelay1.Store(false)
+	ctx2, c2 := context.WithTimeout(t.Context(), 5*time.Second)
+	defer c2()
+	cancel2 = c2
+	err = store.resume(ctx2, RuntimePaths{WorkDir: work, RelayURL: srv2.URL}, nil, dirJob.ID)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context canceled on explicit relay, got %v", err)
+	}
+	if !hitRelay2.Load() || hitRelay1.Load() {
+		t.Fatalf("explicit cfg.RelayURL overridden or unused: hit2=%v hit1=%v", hitRelay2.Load(), hitRelay1.Load())
+	}
+
+	if err := store.cancel(dirJob.ID); err != nil {
+		t.Fatal(err)
 	}
 }

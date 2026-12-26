@@ -32,6 +32,31 @@ var flateWriterPool = sync.Pool{
 	},
 }
 
+var compressBufPool = sync.Pool{
+	New: func() any {
+		return new(bytes.Buffer)
+	},
+}
+
+var chunkReadBufPool sync.Pool
+
+func borrowChunkReadBuf(clen, blockSize int) (*[]byte, []byte) {
+	if pooled := chunkReadBufPool.Get(); pooled != nil {
+		bp := pooled.(*[]byte)
+		if cap(*bp) >= clen {
+			return bp, (*bp)[:clen]
+		}
+	}
+	b := make([]byte, max(clen, blockSize))
+	return &b, b[:clen]
+}
+
+func returnChunkReadBuf(bp *[]byte) {
+	if bp != nil && cap(*bp) <= MaxFrameChunkCap() {
+		chunkReadBufPool.Put(bp)
+	}
+}
+
 // TransferProgress 实时传输指标快照（用于终端进度条与 AI 状态回报）。
 type TransferProgress struct {
 	LeaseUntil    time.Time `json:"-"`
@@ -63,7 +88,10 @@ func ComputeQuickFingerprint(f *os.File, fileName string, size int64) ([16]byte,
 	sample := make([]byte, sampleWindow)
 	offsets := []int64{0}
 	if size > 2*sampleWindow {
-		offsets = append(offsets, size/4, size/2, (size*3)/4, size-sampleWindow)
+		offsets = append(offsets, size/4, size/2, (size*3)/4)
+	}
+	if size > sampleWindow {
+		offsets = append(offsets, size-sampleWindow)
 	}
 	lastOff := int64(-1)
 	for _, off := range offsets {
@@ -89,6 +117,12 @@ func chooseOptimalBlockSize(fileSize int64, kind TransportKind) int {
 	if kind == TransportMQTTBus {
 		return 64 * 1024
 	}
+	if kind == TransportTunnel || kind == TransportRelay {
+		if fileSize < 64<<20 {
+			return 256 * 1024
+		}
+		return 512 * 1024
+	}
 	switch {
 	case fileSize < 16<<20:
 		return 256 * 1024
@@ -99,29 +133,137 @@ func chooseOptimalBlockSize(fileSize int64, kind TransportKind) int {
 	}
 }
 
-func chooseWindowConcurrency(kind TransportKind) int {
+type aimdWindow struct {
+	mu         sync.Mutex
+	cond       *sync.Cond
+	curWin     int
+	minWin     int
+	maxWin     int
+	inFlight   int
+	ackStreak  int
+	closed     bool
+	ewmaNs     int64
+	minTimeout time.Duration
+	maxTimeout time.Duration
+}
+
+func newAIMDWindow(kind TransportKind) *aimdWindow {
+	minW, initW, maxW := 1, 8, 16
+	minTO := 30 * time.Second
 	switch kind {
-	case TransportMQTTBus:
-		return 3
 	case TransportTunnel, TransportRelay:
-		return 8
-	default:
-		return 12
+		minW, initW, maxW = 1, 6, 12
+	case TransportMQTTBus:
+		minW, initW, maxW = 1, 2, 4
+		minTO = 45 * time.Second
 	}
+	w := &aimdWindow{
+		curWin:     initW,
+		minWin:     minW,
+		maxWin:     maxW,
+		minTimeout: minTO,
+		maxTimeout: 120 * time.Second,
+	}
+	w.cond = sync.NewCond(&w.mu)
+	return w
+}
+
+func (w *aimdWindow) Close() {
+	w.mu.Lock()
+	w.closed = true
+	w.cond.Broadcast()
+	w.mu.Unlock()
+}
+
+func (w *aimdWindow) IsClosed() bool {
+	w.mu.Lock()
+	closed := w.closed
+	w.mu.Unlock()
+	return closed
+}
+
+func (w *aimdWindow) Acquire() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for !w.closed && w.inFlight >= w.curWin {
+		w.cond.Wait()
+	}
+	if w.closed {
+		return false
+	}
+	w.inFlight++
+	return true
+}
+
+func (w *aimdWindow) Release() {
+	w.mu.Lock()
+	if w.inFlight > 0 {
+		w.inFlight--
+	}
+	w.cond.Broadcast()
+	w.mu.Unlock()
+}
+
+func (w *aimdWindow) OnAck(rtt time.Duration) {
+	w.mu.Lock()
+	if ns := rtt.Nanoseconds(); ns > 0 {
+		if w.ewmaNs == 0 {
+			w.ewmaNs = ns
+		} else {
+			w.ewmaNs = (w.ewmaNs*3 + ns) / 4
+		}
+	}
+	w.ackStreak++
+	if w.ackStreak >= w.curWin {
+		w.ackStreak = 0
+		if w.curWin < w.maxWin {
+			w.curWin++
+			w.cond.Broadcast()
+		}
+	}
+	w.mu.Unlock()
+}
+
+func (w *aimdWindow) OnCongestion() {
+	w.mu.Lock()
+	w.ackStreak = 0
+	w.curWin = max(w.minWin, w.curWin/2)
+	w.mu.Unlock()
+}
+
+func (w *aimdWindow) ChunkTimeout() time.Duration {
+	w.mu.Lock()
+	ewma := time.Duration(w.ewmaNs)
+	w.mu.Unlock()
+	to := max(w.minTimeout, 3*ewma)
+	if to > w.maxTimeout {
+		to = w.maxTimeout
+	}
+	if to < w.minTimeout {
+		to = w.minTimeout
+	}
+	return to
 }
 
 func maybeCompressBlock(raw []byte, skipCompress bool) ([]byte, bool) {
 	if skipCompress || len(raw) < 1024 {
 		return raw, false
 	}
-	var buf bytes.Buffer
+	buf := compressBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 2<<20 {
+			buf.Reset()
+			compressBufPool.Put(buf)
+		}
+	}()
 	var zw *flate.Writer
 	if pooled := flateWriterPool.Get(); pooled != nil {
 		zw = pooled.(*flate.Writer)
-		zw.Reset(&buf)
+		zw.Reset(buf)
 	} else {
 		var err error
-		zw, err = flate.NewWriter(&buf, flate.BestSpeed)
+		zw, err = flate.NewWriter(buf, flate.BestSpeed)
 		if err != nil {
 			return raw, false
 		}
@@ -134,7 +276,9 @@ func maybeCompressBlock(raw []byte, skipCompress bool) ([]byte, bool) {
 		return raw, false
 	}
 	if buf.Len() < len(raw)*90/100 {
-		return buf.Bytes(), true
+		out := make([]byte, buf.Len())
+		copy(out, buf.Bytes())
+		return out, true
 	}
 	return raw, false
 }
@@ -179,6 +323,43 @@ func (r *ChunkAckRouter) Unregister(tid [16]byte) {
 	r.mu.Unlock()
 }
 
+// SendFileOptions 配置大文件/同步文件的发送目标、基线校验与冲突覆盖策略。
+type SendFileOptions struct {
+	RemoteDestPath   string
+	TargetSHA        string
+	ExpectedLocalSHA string
+	SyncID           string
+	ConflictPolicy   string // "", "create_only", "overwrite_backup", "overwrite"
+}
+
+// isNonRetryableTransferErr 判定传输错误是否属于不可通过断线重连恢复的确定性终止条件。
+func isNonRetryableTransferErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrRemoteFileConflict) || isFileLockedError(err) {
+		return true
+	}
+	msg := err.Error()
+	for _, needle := range []string{
+		"磁盘写入失败",
+		"磁盘同步失败",
+		"无法保存续传进度",
+		"空间不足",
+		"读取本地",
+		fileLockedErrPrefix,
+		ErrRemoteFileConflict.Error(),
+		"禁止覆盖",
+		"目标文件已存在",
+		"已按不覆盖策略跳过",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // SendFileResilient 执行支持自动断线重连、位图断点续传、块级重传与整文件终极 SHA-256 校验的大文件发送。
 func SendFileResilient(
 	ctx context.Context,
@@ -188,7 +369,9 @@ func SendFileResilient(
 	onProgress func(TransferProgress),
 	onNote func(string),
 ) (TransferCommitReply, error) {
-	return sendFile(ctx, getSession, CleanUserPath(localFilePath), remoteDestPath, "", "", onProgress, onNote)
+	return SendFileWithOptions(ctx, getSession, CleanUserPath(localFilePath), SendFileOptions{
+		RemoteDestPath: remoteDestPath,
+	}, onProgress, onNote)
 }
 
 // SendFileGuarded 在接收端校验项目基线后写回文件。空的远端哈希表示新增文件。
@@ -206,7 +389,11 @@ func SendFileGuarded(
 	if expectedLocalSHA != "" && !validTransferSHA(expectedLocalSHA) {
 		return TransferCommitReply{}, errors.New("本机预览 SHA-256 无效")
 	}
-	return sendFile(ctx, getSession, localFilePath, remoteDestPath, strings.ToLower(expectedRemoteSHA), expectedLocalSHA, onProgress, onNote)
+	return SendFileWithOptions(ctx, getSession, localFilePath, SendFileOptions{
+		RemoteDestPath:   remoteDestPath,
+		TargetSHA:        strings.ToLower(expectedRemoteSHA),
+		ExpectedLocalSHA: expectedLocalSHA,
+	}, onProgress, onNote)
 }
 
 func sendFile(
@@ -215,6 +402,40 @@ func sendFile(
 	localFilePath, remoteDestPath, targetSHA, expectedLocalSHA string,
 	onProgress func(TransferProgress), onNote func(string),
 ) (TransferCommitReply, error) {
+	return SendFileWithOptions(ctx, getSession, localFilePath, SendFileOptions{
+		RemoteDestPath:   remoteDestPath,
+		TargetSHA:        targetSHA,
+		ExpectedLocalSHA: expectedLocalSHA,
+	}, onProgress, onNote)
+}
+
+// SendFileWithOptions 执行带同步标识、覆盖策略及自适应 AIMD 滑窗的大文件发送。
+func SendFileWithOptions(
+	ctx context.Context,
+	getSession func(ctx context.Context, attempt int) (*MuxSession, *ChunkAckRouter, error),
+	localFilePath string,
+	opts SendFileOptions,
+	onProgress func(TransferProgress),
+	onNote func(string),
+) (TransferCommitReply, error) {
+	targetSHA := strings.TrimSpace(opts.TargetSHA)
+	if targetSHA != "" && targetSHA != transferTargetMissing {
+		if !validTransferSHA(targetSHA) {
+			return TransferCommitReply{}, errors.New("远端基线 SHA-256 无效")
+		}
+		targetSHA = strings.ToLower(targetSHA)
+	}
+	expectedLocalSHA := strings.TrimSpace(opts.ExpectedLocalSHA)
+	if expectedLocalSHA != "" && !validTransferSHA(expectedLocalSHA) {
+		return TransferCommitReply{}, errors.New("本机预览 SHA-256 无效")
+	}
+	conflictPolicy := strings.TrimSpace(opts.ConflictPolicy)
+	switch conflictPolicy {
+	case "", "create_only", "overwrite_backup", "overwrite":
+	default:
+		return TransferCommitReply{}, fmt.Errorf("不支持的文件覆盖策略：%s", conflictPolicy)
+	}
+
 	f, err := os.Open(localFilePath)
 	if err != nil {
 		return TransferCommitReply{}, fmt.Errorf("无法打开本地待发送文件：%w", err)
@@ -261,7 +482,7 @@ func sendFile(
 			if ctx.Err() != nil {
 				return TransferCommitReply{}, ctx.Err()
 			}
-			if errors.Is(sErr, ErrTransferReconnectDenied) || errors.Is(sErr, errUploadReconnectUnavailable) {
+			if errors.Is(sErr, ErrTransferReconnectDenied) || errors.Is(sErr, errUploadReconnectUnavailable) || isNonRetryableTransferErr(sErr) {
 				return TransferCommitReply{}, sErr
 			}
 			if onNote != nil {
@@ -279,15 +500,18 @@ func sendFile(
 			return TransferCommitReply{}, errors.New("对端版本不支持带冲突检查的项目回传")
 		}
 
-		reply, retryable, runErr := sendAttemptOnce(
-			ctx, sess, router, f, tid, fp, fileName, remoteDestPath,
-			fileSize, uint32(st.Mode().Perm()), skipCompress, targetSHA, expectedLocalSHA, &commitSHA, &totalRetransmits, &jobInitialized, onProgress,
+		reply, retryable, madeProgress, runErr := sendAttemptOnce(
+			ctx, sess, router, f, tid, fp, fileName, opts.RemoteDestPath,
+			fileSize, uint32(st.Mode().Perm()), skipCompress, targetSHA, expectedLocalSHA, opts.SyncID, conflictPolicy, &commitSHA, &totalRetransmits, &jobInitialized, onProgress,
 		)
 		if runErr == nil {
 			completed = true
 			return reply, nil
 		}
-		if !retryable || ctx.Err() != nil {
+		if madeProgress {
+			responseTimeouts = 0
+		}
+		if !retryable || isNonRetryableTransferErr(runErr) || ctx.Err() != nil {
 			return TransferCommitReply{}, ProjectTransferError(runErr)
 		}
 		if errors.Is(runErr, errRPCResponseTimeout) {
@@ -321,12 +545,12 @@ func sendAttemptOnce(
 	fileSize int64,
 	fileMode uint32,
 	skipCompress bool,
-	targetSHA, expectedLocalSHA string,
+	targetSHA, expectedLocalSHA, syncID, conflictPolicy string,
 	commitSHA *string,
 	totalRetransmits *atomic.Uint32,
 	jobInitialized *atomic.Bool,
 	onProgress func(TransferProgress),
-) (TransferCommitReply, bool, error) {
+) (TransferCommitReply, bool, bool, error) {
 	preferredBlock := chooseOptimalBlockSize(fileSize, sess.Kind())
 	var totalChunks uint32
 	if fileSize > 0 {
@@ -341,25 +565,34 @@ func sendAttemptOnce(
 	}
 	var initReply TransferInitReply
 	err := sess.CallContext(ctx, "transfer.init", TransferInitReq{
-		TransferID:  tid,
-		FileName:    fileName,
-		DestRelPath: remoteDestPath,
-		FileSize:    fileSize,
-		BlockSize:   preferredBlock,
-		TotalChunks: totalChunks,
-		FileMode:    fileMode,
-		Fingerprint: fp,
-		CommitSHA:   *commitSHA,
-		TargetSHA:   targetSHA,
+		TransferID:     tid,
+		FileName:       fileName,
+		DestRelPath:    remoteDestPath,
+		FileSize:       fileSize,
+		BlockSize:      preferredBlock,
+		TotalChunks:    totalChunks,
+		FileMode:       fileMode,
+		Fingerprint:    fp,
+		CommitSHA:      *commitSHA,
+		TargetSHA:      targetSHA,
+		SyncID:         syncID,
+		ConflictPolicy: conflictPolicy,
 	}, &initReply, initTimeout, nil)
 	if err != nil {
-		return TransferCommitReply{}, uploadRPCNeedsReconnect(sess, err), err
+		return TransferCommitReply{}, !isNonRetryableTransferErr(err) && uploadRPCNeedsReconnect(sess, err), false, err
 	}
 	if initReply.Committed != nil {
 		if *commitSHA == "" || initReply.Committed.Size != fileSize || !stringsEqualFoldHex(initReply.Committed.VerifiedSHA, *commitSHA) {
-			return TransferCommitReply{}, false, errors.New("接收端上传完成回执与待确认传输不一致")
+			return TransferCommitReply{}, false, false, errors.New("接收端上传完成回执与待确认传输不一致")
 		}
-		return *initReply.Committed, false, nil
+		return *initReply.Committed, false, false, nil
+	}
+	if initReply.BlockSize < 16<<10 || initReply.BlockSize > MaxFrameChunkCap() {
+		return TransferCommitReply{}, false, false, fmt.Errorf("接收端返回了无效的分块大小：%d", initReply.BlockSize)
+	}
+	wantChunks, cErr := expectedChunkTotal(fileSize, initReply.BlockSize)
+	if cErr != nil || initReply.TotalChunks != wantChunks {
+		return TransferCommitReply{}, false, false, errors.New("接收端返回的分块数量与文件大小不一致")
 	}
 	jobInitialized.Store(true)
 
@@ -381,7 +614,7 @@ func sendAttemptOnce(
 	startTime := time.Now()
 	baseBytes := ackedBytes.Load()
 
-	// 组装异步 ACK 等待表与滑窗并发发送器
+	// 组装异步 ACK 等待表与自适应 AIMD 滑窗并发发送器
 	var waitMu sync.Mutex
 	waiters := make(map[uint32]chan ChunkAck)
 	router.Register(tid, func(ack ChunkAck) {
@@ -398,13 +631,43 @@ func sendAttemptOnce(
 	defer router.Unregister(tid)
 
 	if totalChunks > 0 {
-		win := chooseWindowConcurrency(sess.Kind())
-		sem := make(chan struct{}, win)
+		win := newAIMDWindow(sess.Kind())
 		errCh := make(chan error, 1)
+		var errOnce sync.Once
+		reportErr := func(e error) {
+			errOnce.Do(func() {
+				select {
+				case errCh <- e:
+				default:
+				}
+				win.Close()
+			})
+		}
+
+		gateCtx, cancelGate := context.WithCancel(ctx)
+		var gateWG sync.WaitGroup
+		gateWG.Add(1)
+		go func() {
+			defer gateWG.Done()
+			select {
+			case <-gateCtx.Done():
+			case <-sess.Done():
+			}
+			win.Close()
+		}()
+		defer func() {
+			cancelGate()
+			gateWG.Wait()
+		}()
+
 		var wg sync.WaitGroup
 
 		// 进度刷新协程（采用 EWMA 实时速率，灵敏反映链路波动）
 		stopProg := make(chan struct{})
+		var stopProgOnce sync.Once
+		closeStopProg := func() {
+			stopProgOnce.Do(func() { close(stopProg) })
+		}
 		if onProgress != nil {
 			go func() {
 				tk := time.NewTicker(250 * time.Millisecond)
@@ -451,35 +714,55 @@ func sendAttemptOnce(
 			}
 			select {
 			case err := <-errCh:
-				close(stopProg)
+				closeStopProg()
 				wg.Wait()
-				return TransferCommitReply{}, true, err
+				return TransferCommitReply{}, !isNonRetryableTransferErr(err), doneChunks.Load() > resumedChunks, err
 			case <-ctx.Done():
-				close(stopProg)
+				closeStopProg()
 				wg.Wait()
-				return TransferCommitReply{}, false, ctx.Err()
+				return TransferCommitReply{}, false, doneChunks.Load() > resumedChunks, ctx.Err()
 			case <-sess.Done():
-				close(stopProg)
+				closeStopProg()
 				wg.Wait()
-				return TransferCommitReply{}, true, sess.CloseErr()
-			case sem <- struct{}{}:
+				return TransferCommitReply{}, true, doneChunks.Load() > resumedChunks, sess.CloseErr()
+			default:
+			}
+			if !win.Acquire() {
+				closeStopProg()
+				wg.Wait()
+				select {
+				case err := <-errCh:
+					return TransferCommitReply{}, !isNonRetryableTransferErr(err), doneChunks.Load() > resumedChunks, err
+				default:
+				}
+				if ctx.Err() != nil {
+					return TransferCommitReply{}, false, doneChunks.Load() > resumedChunks, ctx.Err()
+				}
+				return TransferCommitReply{}, true, doneChunks.Load() > resumedChunks, sess.CloseErr()
+			}
+			select {
+			case err := <-errCh:
+				win.Release()
+				closeStopProg()
+				wg.Wait()
+				return TransferCommitReply{}, !isNonRetryableTransferErr(err), doneChunks.Load() > resumedChunks, err
+			default:
 			}
 
 			chunkIdx := idx
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				defer func() { <-sem }()
+				defer win.Release()
 
 				off := int64(chunkIdx) * int64(blockSize)
 				clen := int(chunkLenAt(fileSize, blockSize, chunkIdx))
-				raw := make([]byte, clen)
+				rawBufPtr, raw := borrowChunkReadBuf(clen, blockSize)
+				defer returnChunkReadBuf(rawBufPtr)
+
 				n, rErr := f.ReadAt(raw, off)
 				if (rErr != nil && rErr != io.EOF) || n != clen {
-					select {
-					case errCh <- errors.New("读取本地文件块失败"):
-					default:
-					}
+					reportErr(errors.New("读取本地文件块失败"))
 					return
 				}
 				sum := sha256.Sum256(raw)
@@ -487,14 +770,34 @@ func sendAttemptOnce(
 
 				// 单块最多本地重试 4 次（处理弱网偶发超时或校验错），仍失败则交由外层断线重连
 				for retry := 0; retry < 4; retry++ {
+					if win.IsClosed() {
+						return
+					}
 					if retry > 0 {
 						totalRetransmits.Add(1)
+						backoff := time.Duration(250*retry) * time.Millisecond
+						if backoff > 800*time.Millisecond {
+							backoff = 800 * time.Millisecond
+						}
+						bt := time.NewTimer(backoff)
+						select {
+						case <-bt.C:
+						case <-sess.Done():
+							bt.Stop()
+							reportErr(sess.CloseErr())
+							return
+						case <-ctx.Done():
+							bt.Stop()
+							return
+						}
 					}
 					ackCh := make(chan ChunkAck, 1)
 					waitMu.Lock()
 					waiters[chunkIdx] = ackCh
 					waitMu.Unlock()
 
+					attemptStart := time.Now()
+					chunkTO := win.ChunkTimeout()
 					pushErr := sess.PushChunkContext(ctx, ChunkFrame{
 						TransferID: tid,
 						Index:      chunkIdx,
@@ -508,14 +811,11 @@ func sendAttemptOnce(
 						waitMu.Lock()
 						delete(waiters, chunkIdx)
 						waitMu.Unlock()
-						select {
-						case errCh <- pushErr:
-						default:
-						}
+						reportErr(pushErr)
 						return
 					}
 
-					t := time.NewTimer(18 * time.Second)
+					t := time.NewTimer(chunkTO)
 					select {
 					case ack := <-ackCh:
 						t.Stop()
@@ -523,55 +823,54 @@ func sendAttemptOnce(
 						delete(waiters, chunkIdx)
 						waitMu.Unlock()
 						if ack.OK {
+							win.OnAck(time.Since(attemptStart))
 							ackedBytes.Add(int64(clen))
 							doneChunks.Add(1)
 							return
 						}
-						if strings.Contains(ack.Error, "磁盘写入失败") {
-							select {
-							case errCh <- errors.New(ack.Error):
-							default:
-							}
+						ackErr := errors.New(ack.Error)
+						if isNonRetryableTransferErr(ackErr) {
+							reportErr(ackErr)
 							return
 						}
+						win.OnCongestion()
 					case <-t.C:
 						waitMu.Lock()
 						delete(waiters, chunkIdx)
 						waitMu.Unlock()
+						win.OnCongestion()
 					case <-sess.Done():
 						t.Stop()
 						waitMu.Lock()
 						delete(waiters, chunkIdx)
 						waitMu.Unlock()
-						select {
-						case errCh <- sess.CloseErr():
-						default:
-						}
+						reportErr(sess.CloseErr())
 						return
 					case <-ctx.Done():
 						t.Stop()
+						waitMu.Lock()
+						delete(waiters, chunkIdx)
+						waitMu.Unlock()
 						return
 					}
 				}
-				select {
-				case errCh <- errors.New("弱网连续分块确认超时"):
-				default:
-				}
+				reportErr(errors.New("弱网连续分块确认超时"))
 			}()
 		}
 
 		wg.Wait()
-		close(stopProg)
+		closeStopProg()
+		if ctx.Err() != nil {
+			return TransferCommitReply{}, false, doneChunks.Load() > resumedChunks, ctx.Err()
+		}
 		select {
 		case err := <-errCh:
-			if strings.Contains(err.Error(), "磁盘写入失败") || strings.Contains(err.Error(), "读取本地") {
-				return TransferCommitReply{}, false, err
-			}
-			return TransferCommitReply{}, true, err
+			return TransferCommitReply{}, !isNonRetryableTransferErr(err), doneChunks.Load() > resumedChunks, err
 		default:
 		}
 	}
 
+	madeProgress := doneChunks.Load() > resumedChunks
 	dt := time.Since(startTime).Seconds()
 	avgSpd := 0.0
 	if dt > 0.01 && fileSize >= baseBytes {
@@ -593,11 +892,11 @@ func sendAttemptOnce(
 	}
 
 	if err := ctx.Err(); err != nil {
-		return TransferCommitReply{}, false, err
+		return TransferCommitReply{}, false, madeProgress, err
 	}
 	// 计算发送端全文件 SHA-256 并请求对端核验落盘。
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return TransferCommitReply{}, false, err
+		return TransferCommitReply{}, false, madeProgress, err
 	}
 	hbCtx, stopHB := context.WithCancel(ctx)
 	if sess.PeerHasCap(CapAbortV1) {
@@ -626,20 +925,20 @@ func sendAttemptOnce(
 	stopHB()
 	if err != nil {
 		if ctx.Err() != nil {
-			return TransferCommitReply{}, false, ctx.Err()
+			return TransferCommitReply{}, false, madeProgress, ctx.Err()
 		}
 		if isSessionClosed(sess) {
-			return TransferCommitReply{}, true, sess.CloseErr()
+			return TransferCommitReply{}, true, madeProgress, sess.CloseErr()
 		}
-		return TransferCommitReply{}, false, err
+		return TransferCommitReply{}, false, madeProgress, err
 	}
 	if expectedLocalSHA != "" {
 		current, err := f.Stat()
 		if err != nil {
-			return TransferCommitReply{}, false, err
+			return TransferCommitReply{}, false, madeProgress, err
 		}
 		if current.Size() != fileSize || !stringsEqualFoldHex(totalHex, expectedLocalSHA) {
-			return TransferCommitReply{}, false, errors.New("本机文件在预览后发生变化，请重新预览")
+			return TransferCommitReply{}, false, madeProgress, errors.New("本机文件在预览后发生变化，请重新预览")
 		}
 	}
 	*commitSHA = totalHex
@@ -649,12 +948,12 @@ func sendAttemptOnce(
 		TransferID:  tid,
 		TotalSHA256: totalHex,
 	}, &commitReply, commitTimeout, nil); err != nil {
-		return TransferCommitReply{}, uploadRPCNeedsReconnect(sess, err), err
+		return TransferCommitReply{}, !isNonRetryableTransferErr(err) && uploadRPCNeedsReconnect(sess, err), madeProgress, err
 	}
 	if commitReply.Size != fileSize || !stringsEqualFoldHex(commitReply.VerifiedSHA, totalHex) {
-		return TransferCommitReply{}, false, errors.New("接收端上传完成回执与已发送文件不一致")
+		return TransferCommitReply{}, false, madeProgress, errors.New("接收端上传完成回执与已发送文件不一致")
 	}
-	return commitReply, false, nil
+	return commitReply, false, madeProgress, nil
 }
 
 func uploadRPCNeedsReconnect(sess *MuxSession, err error) bool {

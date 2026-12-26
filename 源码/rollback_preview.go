@@ -38,6 +38,8 @@ func formatSessionSourceLabel(src string) string {
 		return "远程协助"
 	case SessionSourceLocalAI:
 		return "本机AI"
+	case SessionSourceTransferSync:
+		return "弱网同步"
 	default:
 		return "历史会话"
 	}

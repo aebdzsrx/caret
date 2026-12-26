@@ -4,6 +4,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -49,7 +50,12 @@ func TestLinuxLeaseHeadless(t *testing.T) {
 	}
 	paths := leaseLoginFiles(s.startup)
 	data, err := os.ReadFile(paths[1])
-	if err != nil || !strings.Contains(string(data), "--resume-transfer="+job.ID) || !strings.Contains(string(data), "RuntimeMaxSec=3h") {
+	exe, exeErr := os.Executable()
+	if exeErr != nil {
+		t.Fatal(exeErr)
+	}
+	wantExec := "ExecStart=:" + strconv.Quote(strings.ReplaceAll(exe, "%", "%%")) + " --workdir " + strconv.Quote(strings.ReplaceAll(job.Work, "%", "%%")) + " --resume-transfer=" + job.ID
+	if err != nil || !strings.Contains(string(data), "ExecStart=:\"") || strings.Contains(string(data), "ExecStart=\":") || !strings.Contains(string(data), wantExec) || !strings.Contains(string(data), "RuntimeMaxSec=3h") {
 		t.Fatal("invalid unit", err)
 	}
 	t.Setenv("DISPLAY", ":1")

@@ -43,6 +43,11 @@ type Conn struct {
 	readBuf           []byte
 	idleReadNano      atomic.Int64
 	writeDeadlineNano atomic.Int64
+	pongInitOnce      sync.Once
+	pongStartOnce     sync.Once
+	pongStopOnce      sync.Once
+	pongCh            chan []byte
+	pongStop          chan struct{}
 	closed            atomic.Bool
 }
 
@@ -66,11 +71,13 @@ func NewConn(raw net.Conn, br *bufio.Reader, isClient bool) *Conn {
 	if br == nil {
 		br = bufio.NewReaderSize(raw, 64*1024)
 	}
-	return &Conn{
+	c := &Conn{
 		raw:      raw,
 		br:       br,
 		isClient: isClient,
 	}
+	c.ensurePongInit()
+	return c
 }
 
 func ComputeAcceptKey(wsKey string) string {
@@ -175,13 +182,22 @@ func DialWithHeaders(ctx context.Context, targetURL string, timeout time.Duratio
 	}
 
 	keepConn := false
+	var connMu sync.Mutex
 	transportConn := raw
 	defer func() {
 		if !keepConn {
-			_ = transportConn.Close()
+			connMu.Lock()
+			tc := transportConn
+			connMu.Unlock()
+			_ = tc.Close()
 		}
 	}()
-	stopCancel := context.AfterFunc(ctx, func() { _ = transportConn.Close() })
+	stopCancel := context.AfterFunc(ctx, func() {
+		connMu.Lock()
+		tc := transportConn
+		connMu.Unlock()
+		_ = tc.Close()
+	})
 	defer stopCancel()
 
 	if useTLS {
@@ -193,7 +209,9 @@ func DialWithHeaders(ctx context.Context, targetURL string, timeout time.Duratio
 			return nil, err
 		}
 		raw = tlsConn
+		connMu.Lock()
 		transportConn = tlsConn
+		connMu.Unlock()
 	}
 
 	var keyBytes [16]byte
@@ -419,9 +437,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 			_ = c.Close()
 			return 0, io.EOF
 		case 0x9: // Ping -> Pong (echo payload, masked if client)
-			if err := c.writeControl(0xA, payload); err != nil {
-				return 0, err
-			}
+			c.enqueuePong(payload)
 		case 0xA: // Pong
 			continue
 		case 0x1, 0x2: // Text / Binary
@@ -444,9 +460,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 					_ = c.Close()
 					return 0, io.EOF
 				case 0x9:
-					if err := c.writeControl(0xA, fPayload); err != nil {
-						return 0, err
-					}
+					c.enqueuePong(fPayload)
 				case 0xA:
 					// 忽略交错 Pong
 				case 0x0:
@@ -733,10 +747,74 @@ func (c *Conn) PingLoop(ctx context.Context, interval time.Duration) {
 	}
 }
 
+func (c *Conn) ensurePongInit() {
+	c.pongInitOnce.Do(func() {
+		if c.pongCh == nil {
+			c.pongCh = make(chan []byte, 1)
+		}
+		if c.pongStop == nil {
+			c.pongStop = make(chan struct{})
+		}
+	})
+}
+
+func (c *Conn) enqueuePong(payload []byte) {
+	if c.closed.Load() {
+		return
+	}
+	c.ensurePongInit()
+	var cp []byte
+	if len(payload) > 0 {
+		if len(payload) > maxControlPayload {
+			payload = payload[:maxControlPayload]
+		}
+		cp = append([]byte(nil), payload...)
+	}
+	select {
+	case c.pongCh <- cp:
+	default:
+		select {
+		case <-c.pongCh:
+		default:
+		}
+		select {
+		case c.pongCh <- cp:
+		default:
+		}
+	}
+	if c.closed.Load() {
+		return
+	}
+	c.pongStartOnce.Do(func() {
+		go c.pongLoop()
+	})
+}
+
+func (c *Conn) pongLoop() {
+	for {
+		select {
+		case <-c.pongStop:
+			return
+		case payload := <-c.pongCh:
+			if c.closed.Load() {
+				return
+			}
+			if err := c.writeControl(0xA, payload); err != nil {
+				_ = c.Close()
+				return
+			}
+		}
+	}
+}
+
 func (c *Conn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
+	c.ensurePongInit()
+	c.pongStopOnce.Do(func() {
+		close(c.pongStop)
+	})
 	return c.raw.Close()
 }
 

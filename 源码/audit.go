@@ -17,6 +17,8 @@ const (
 
 const sensitiveKeyPattern = `(?:[a-z0-9_.-]*[_-])?(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key)`
 
+var auditSensitiveKeyRe = regexp.MustCompile(`(?i)^` + sensitiveKeyPattern + `$`)
+
 // 审计日志会被长期留存，命令行、JSON 参数及扩展键值对里的口令/令牌/密钥不能原样落盘。
 var auditRedactors = []struct {
 	re   *regexp.Regexp
@@ -25,6 +27,8 @@ var auditRedactors = []struct {
 	{regexp.MustCompile(`(?i)("?` + sensitiveKeyPattern + `"?\s*[=:]\s*")([^"]*)(")`), `${1}***${3}`},
 	{regexp.MustCompile(`(?i)('?` + sensitiveKeyPattern + `'?\s*[=:]\s*')([^']*)(')`), `${1}***${3}`},
 	{regexp.MustCompile(`(?i)(` + sensitiveKeyPattern + `)(\s*[=:]\s*)([^\s"']+)`), `${1}${2}***`},
+	{regexp.MustCompile(`(?i)(--?` + sensitiveKeyPattern + `)(\s+")([^"]*)(")`), `${1}${2}***${4}`},
+	{regexp.MustCompile(`(?i)(--?` + sensitiveKeyPattern + `)(\s+')([^']*)(')`), `${1}${2}***${4}`},
 	{regexp.MustCompile(`(?i)(--?` + sensitiveKeyPattern + `)(\s+)([^\s"']+)`), `${1}${2}***`},
 	{regexp.MustCompile(`(?i)(authorization\s*:\s*(?:bearer|basic)\s+)([^\s"']+)`), `${1}***`},
 	{regexp.MustCompile(`(://[^/\s:@]+:)([^@/\s]+)(@)`), `${1}***${3}`},
@@ -42,10 +46,9 @@ func redactExtraMap(extra map[string]string) map[string]string {
 	if len(extra) == 0 {
 		return nil
 	}
-	keyRe := regexp.MustCompile(`(?i)^` + sensitiveKeyPattern + `$`)
 	out := make(map[string]string, len(extra))
 	for k, v := range extra {
-		if keyRe.MatchString(k) {
+		if auditSensitiveKeyRe.MatchString(k) {
 			out[k] = "***"
 		} else {
 			out[k] = redactSensitive(v)

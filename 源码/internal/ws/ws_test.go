@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -239,6 +240,149 @@ func TestDialThroughHTTPConnectProxyAndCustomHeaders(t *testing.T) {
 	}
 	if string(got[:]) != "via-proxy:proxied!!" {
 		t.Fatalf("unexpected proxied reply: %q", got)
+	}
+}
+
+type blockingWriteConn struct {
+	net.Conn
+	startOnce    sync.Once
+	unblockOnce  sync.Once
+	writeStarted chan struct{}
+	unblockWrite chan struct{}
+}
+
+func (b *blockingWriteConn) Write(p []byte) (int, error) {
+	b.startOnce.Do(func() { close(b.writeStarted) })
+	<-b.unblockWrite
+	return b.Conn.Write(p)
+}
+
+func (b *blockingWriteConn) unblock() {
+	b.unblockOnce.Do(func() { close(b.unblockWrite) })
+}
+
+func (b *blockingWriteConn) Close() error {
+	b.unblock()
+	return b.Conn.Close()
+}
+
+func TestReadPingDoesNotBlockOnSlowWrite(t *testing.T) {
+	c1, c2 := net.Pipe()
+	bwc := &blockingWriteConn{
+		Conn:         c1,
+		writeStarted: make(chan struct{}),
+		unblockWrite: make(chan struct{}),
+	}
+	wsClient := NewConn(bwc, nil, true)
+	wsServer := NewConn(c2, nil, false)
+	defer wsClient.Close()
+	defer wsServer.Close()
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := wsClient.Write([]byte("slow-outbound"))
+		writeDone <- err
+	}()
+
+	// 确保 Write 已持有 writeMu 并阻塞在底层写入中
+	select {
+	case <-bwc.writeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Write to enter blocking state")
+	}
+
+	serverSendErr := make(chan error, 1)
+	go func() {
+		if err := wsServer.writeControl(0x9, []byte("ping-hb")); err != nil {
+			serverSendErr <- err
+			return
+		}
+		if _, err := wsServer.Write([]byte("fast-data")); err != nil {
+			serverSendErr <- err
+			return
+		}
+		serverSendErr <- nil
+	}()
+
+	readDone := make(chan error, 1)
+	got := make([]byte, 9)
+	go func() {
+		_, err := io.ReadFull(wsClient, got)
+		readDone <- err
+	}()
+
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatalf("Read failed on ping while write was blocked: %v", err)
+		}
+		if string(got) != "fast-data" {
+			t.Fatalf("unexpected read payload: got %q want %q", got, "fast-data")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Read blocked on slow Write while handling Ping!")
+	}
+
+	if err := <-serverSendErr; err != nil {
+		t.Fatalf("server send failed: %v", err)
+	}
+
+	// 放行阻塞写入并验证慢写数据与后台异步 Pong 均完整送达对端
+	type rxFrame struct {
+		opcode  byte
+		payload []byte
+	}
+	rxCh := make(chan rxFrame, 2)
+	rxErrCh := make(chan error, 1)
+	go func() {
+		for i := 0; i < 2; i++ {
+			_, op, pl, err := wsServer.readFrame()
+			if err != nil {
+				rxErrCh <- err
+				return
+			}
+			rxCh <- rxFrame{opcode: op, payload: pl}
+		}
+		rxErrCh <- nil
+	}()
+
+	bwc.unblock()
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatalf("unblocked Write failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for unblocked Write to finish")
+	}
+
+	select {
+	case err := <-rxErrCh:
+		if err != nil {
+			t.Fatalf("server readFrame failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for server to receive slow-outbound and async Pong")
+	}
+
+	var sawData, sawPong bool
+	for i := 0; i < 2; i++ {
+		f := <-rxCh
+		switch f.opcode {
+		case 0x2:
+			if string(f.payload) != "slow-outbound" {
+				t.Fatalf("unexpected outbound data: %q", f.payload)
+			}
+			sawData = true
+		case 0xA:
+			if string(f.payload) != "ping-hb" {
+				t.Fatalf("unexpected pong payload: %q", f.payload)
+			}
+			sawPong = true
+		}
+	}
+	if !sawData || !sawPong {
+		t.Fatalf("expected both outbound data and async Pong, got sawData=%v sawPong=%v", sawData, sawPong)
 	}
 }
 

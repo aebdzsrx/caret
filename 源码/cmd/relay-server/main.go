@@ -381,9 +381,15 @@ func (h *relayHub) closeAll() {
 	for _, room := range rooms {
 		if room.a != nil {
 			room.a.cancel()
+			if room.a.reader != nil {
+				room.a.reader.Close()
+			}
 		}
 		if room.b != nil {
 			room.b.cancel()
+			if room.b.reader != nil {
+				room.b.reader.Close()
+			}
 		}
 		room.finishOnce.Do(func() { close(room.done) })
 	}
@@ -508,10 +514,9 @@ func (h *relayHub) authorizeRequest(r *http.Request) bool {
 			got = strings.TrimSpace(auth[7:])
 		}
 	}
-	if len(got) != len(h.authToken) {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(got), []byte(h.authToken)) == 1
+	gotHash := sha256.Sum256([]byte(got))
+	wantHash := sha256.Sum256([]byte(h.authToken))
+	return subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) == 1
 }
 
 func extractClientIP(remoteAddr string) string {
@@ -658,6 +663,8 @@ func (h *relayHub) handleRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	if side.bridge {
 		log.Printf("relay pair started tag=%s ip_a=%s ip_b=%s", tag, side.clientIP, peer.clientIP)
+		side.reader.armed.Store(true)
+		peer.reader.armed.Store(true)
 		readyErrCh := make(chan error, 2)
 		go func() {
 			_ = conn.SetWriteDeadline(time.Now().Add(bridgeWriteTimeout))
@@ -722,6 +729,7 @@ type streamReader struct {
 	done      chan struct{}
 	doneOnce  sync.Once
 	closeOnce sync.Once
+	armed     atomic.Bool
 	current   []byte
 }
 
@@ -740,6 +748,10 @@ func (r *streamReader) readPump() {
 	for {
 		n, err := r.conn.Read(buffer)
 		if n > 0 {
+			if !r.armed.Load() {
+				r.Close()
+				return
+			}
 			chunk := append([]byte(nil), buffer[:n]...)
 			select {
 			case r.chunks <- chunk:
@@ -871,6 +883,8 @@ func (w deadlineWSWriter) Write(p []byte) (int, error) {
 }
 
 func bridgePair(a *ws.Conn, aReader *streamReader, b *ws.Conn, bReader *streamReader, maxRoomMbps float64, maxRoomBytes int64, cancelCh <-chan struct{}) (int64, int64, string) {
+	aReader.armed.Store(true)
+	bReader.armed.Store(true)
 	waitCtx, stopWait := context.WithCancel(context.Background())
 	defer stopWait()
 	guard := newTrafficGuard(maxRoomMbps, maxRoomBytes, waitCtx.Done())

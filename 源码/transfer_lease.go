@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,6 +18,15 @@ import (
 const leaseLifetime = 3 * time.Hour
 const leaseCap = "single_file_lease_v1"
 const leaseRequiredCap = "single_file_lease_required_v1"
+const leaseSyncCap = "dir_sync_lease_v1"
+
+type leaseSyncEntry struct {
+	RelPath string `json:"rel_path"`
+	Size    int64  `json:"size"`
+	SHA     string `json:"sha"`
+	Mode    uint32 `json:"mode,omitempty"`
+	Policy  string `json:"policy"` // "create_only" | "overwrite_backup"
+}
 
 // 只交换文件描述，不传本机绝对路径，也不复用原配对码。
 type leaseFile struct {
@@ -48,7 +58,7 @@ func describeLeaseFile(ctx context.Context, path string) (leaseFile, error) {
 	if err != nil {
 		return v, err
 	}
-	v.SHA, err = hashDownloadFile(ctx, nil, withHashProgress(f, v.Size, "源文件 SHA-256", uiLine))
+	v.SHA, err = hashDownloadFile(ctx, nil, withHashProgress(io.LimitReader(f, v.Size), v.Size, "源文件 SHA-256", uiLine))
 	if err != nil {
 		return v, err
 	}
@@ -72,14 +82,43 @@ func (g leaseGrant) valid(now time.Time) bool {
 
 type fileLease struct {
 	leaseGrant
-	File leaseFile
-	Send bool
-	Path string
-	Work string
+	File     leaseFile        `json:"File"`
+	Send     bool             `json:"Send"`
+	Path     string           `json:"Path"`
+	Work     string           `json:"Work"`
+	RelayURL string           `json:"RelayURL,omitempty"`
+	IsDir    bool             `json:"IsDir,omitempty"`
+	SyncID   string           `json:"SyncID,omitempty"`
+	WrapRoot bool             `json:"WrapRoot,omitempty"`
+	Files    []leaseSyncEntry `json:"Files,omitempty"`
+}
+
+func validLeaseSyncEntry(e leaseSyncEntry) bool {
+	if validateProjectPath(e.RelPath) != nil {
+		return false
+	}
+	if e.Size < 0 || !validTransferSHA(e.SHA) {
+		return false
+	}
+	return e.Policy == "create_only" || e.Policy == "overwrite_backup"
 }
 
 func (t fileLease) valid(work string, now time.Time) bool {
-	return t.Work == work && t.leaseGrant.valid(now) && t.File.valid() && filepath.IsAbs(t.Path) && (!t.Send || filepath.Base(t.Path) == t.File.Name)
+	if t.Work != work || !t.leaseGrant.valid(now) || !filepath.IsAbs(t.Path) {
+		return false
+	}
+	if t.IsDir {
+		if len(t.Files) == 0 {
+			return false
+		}
+		for _, entry := range t.Files {
+			if !validLeaseSyncEntry(entry) {
+				return false
+			}
+		}
+		return true
+	}
+	return t.File.valid() && (!t.Send || filepath.Base(t.Path) == t.File.Name)
 }
 
 // 临时授权仅放在当前用户配置目录，不随绿色程序目录和接收文件一起复制。
@@ -246,7 +285,22 @@ func invalidLeaseJSON(err error) bool {
 func (s leaseStore) uninstall() error {
 	unlock, err := s.lock()
 	if err != nil {
-		return errors.New("请先结束当前托管再卸载")
+		if t, rErr := s.read(); rErr == nil && len(t.ID) == 32 {
+			if _, dErr := hex.DecodeString(t.ID); dErr == nil {
+				_ = os.WriteFile(s.file+"."+t.ID+".cancel", nil, 0600)
+			}
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+			unlock, err = s.lock()
+			if err == nil {
+				break
+			}
+		}
+		if err != nil {
+			return errors.New("请先结束当前托管再卸载")
+		}
 	}
 	defer unlock()
 	return s.clear()
@@ -270,6 +324,9 @@ func (s leaseStore) resume(ctx context.Context, cfg RuntimePaths, audit *AuditLo
 	if t.ID != id {
 		return errors.New("不是当前托管任务")
 	}
+	if cfg.RelayURL == "" && t.RelayURL != "" {
+		cfg.RelayURL = strings.TrimSpace(t.RelayURL)
+	}
 	return s.run(ctx, cfg, audit, t, false)
 }
 
@@ -281,7 +338,31 @@ func (s leaseStore) manage(ctx context.Context, cfg RuntimePaths, audit *AuditLo
 			uiLine("若已在后台运行，可查看进度：journalctl --user -fu " + filepath.Base(paths[1]))
 		}
 	}
-	if !t.Send {
+	if t.IsDir {
+		var totalBytes int64
+		for _, entry := range t.Files {
+			totalBytes += entry.Size
+		}
+		if t.Send {
+			uiLine(fmt.Sprintf("目录发送任务：共 %d 个文件（总计 %s），续传时将自动跳过一致文件", len(t.Files), FormatBytes(totalBytes)))
+		} else if root, err := os.OpenRoot(t.Path); err == nil {
+			matched := 0
+			resuming := 0
+			for _, entry := range t.Files {
+				nativeRel := filepath.FromSlash(entry.RelPath)
+				if st, sErr := root.Lstat(nativeRel); sErr == nil && st.Mode().IsRegular() && st.Size() == entry.Size {
+					matched++
+				}
+				var meta persistedTransferMeta
+				if b, mErr := root.ReadFile(nativeRel + ".assist.meta.json"); mErr == nil && json.Unmarshal(b, &meta) == nil &&
+					meta.FileSize == entry.Size && meta.TotalChunks > 0 && uint64(len(meta.Bitmap)) == (uint64(meta.TotalChunks)+7)/8 {
+					resuming++
+				}
+			}
+			_ = root.Close()
+			uiLine(fmt.Sprintf("已记录进度：目标就位 %d/%d 个文件（断点暂存 %d 个，总计 %s，最终以逐文件校验为准）", matched, len(t.Files), resuming, FormatBytes(totalBytes)))
+		}
+	} else if !t.Send {
 		var meta persistedTransferMeta
 		if b, e := os.ReadFile(filepath.Join(t.Path, t.File.Name+".assist.meta.json")); e == nil && json.Unmarshal(b, &meta) == nil && meta.Fingerprint == t.File.Fingerprint && meta.FileSize == t.File.Size && meta.TotalChunks > 0 && uint64(len(meta.Bitmap)) == (uint64(meta.TotalChunks)+7)/8 {
 			done := countBitmapOnes(meta.Bitmap, meta.TotalChunks)
@@ -309,6 +390,18 @@ func showLease(t fileLease, title string) {
 	role := "接收"
 	if t.Send {
 		role = "发送"
+	}
+	if t.IsDir {
+		var totalBytes int64
+		for _, entry := range t.Files {
+			totalBytes += entry.Size
+		}
+		uiCard(title+" · "+role+"（目录同步）", cCyan, []string{
+			uiKV("目录", fmt.Sprintf("%d 个文件 · %s", len(t.Files), FormatBytes(totalBytes))),
+			uiKV("位置", sanitizeSingleLine(t.Path)),
+			uiKV("到期", t.expires().Local().Format("2006-01-02 15:04:05")+" · 剩余 "+time.Until(t.expires()).Round(time.Second).String()),
+		})
+		return
 	}
 	uiCard(title+" · "+role, cCyan, []string{
 		uiKV("文件", sanitizeSingleLine(t.File.Name)+" · "+FormatBytes(t.File.Size)),

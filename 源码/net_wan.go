@@ -1215,18 +1215,18 @@ func (b *SignalBus) SetParentCancel(cancel context.CancelFunc) {
 // ============================================================================
 
 const (
-	arqFlagDATA        byte   = 2
-	arqFlagACK         byte   = 3
-	arqFlagFIN         byte   = 4
-	arqMaxSeg                 = 24 * 1024
-	arqInitWinSize            = 8
-	arqHeaderLen              = 9
-	arqWndMark         uint32 = 0x80000000
-	arqRxHighWater            = 2 << 20 // 2 MiB 接收窗口通告水线
-	arqRxHardCap              = 4 << 20 // 4 MiB 接收缓冲硬上限，防慢消费与零窗口探针无限涨内存
-	arqMaxWndAdvertise        = 32
-	arqZeroWndProbeWait       = 250 * time.Millisecond
-	arqDupAckMinGap           = 250 * time.Millisecond
+	arqFlagDATA         byte   = 2
+	arqFlagACK          byte   = 3
+	arqFlagFIN          byte   = 4
+	arqMaxSeg                  = 24 * 1024
+	arqInitWinSize             = 8
+	arqHeaderLen               = 9
+	arqWndMark          uint32 = 0x80000000
+	arqRxHighWater             = 2 << 20 // 2 MiB 接收窗口通告水线
+	arqRxHardCap               = 4 << 20 // 4 MiB 接收缓冲硬上限，防慢消费与零窗口探针无限涨内存
+	arqMaxWndAdvertise         = 32
+	arqZeroWndProbeWait        = 250 * time.Millisecond
+	arqDupAckMinGap            = 250 * time.Millisecond
 )
 
 type arqStreamConn struct {
@@ -1260,6 +1260,7 @@ type arqStreamConn struct {
 	writeDeadline  atomic.Int64 // UnixNano，0 表示未设置
 	lastRx         atomic.Int64
 	closed         atomic.Bool
+	closedCh       chan struct{}
 	closeOnce      sync.Once
 }
 
@@ -1283,6 +1284,7 @@ func newARQStreamConn(bus *SignalBus, key InviteKey, streamID uint64, isInitiato
 		peerWnd:   arqInitWinSize,
 		inFlight:  make(map[uint32][]byte),
 		oooBuf:    make(map[uint32][]byte),
+		closedCh:  make(chan struct{}),
 	}
 	c.winCond = sync.NewCond(&c.winMu)
 	c.rxCond = sync.NewCond(&c.rxMu)
@@ -1342,6 +1344,20 @@ func (c *arqStreamConn) checkOrderedFinLocked() {
 	}
 }
 
+// drainOOOLocked 必须在持有 rxMu 时调用，按 nextRxSeq 尽量把已收到的连续乱序分段推进至 rxReady。
+func (c *arqStreamConn) drainOOOLocked() {
+	for {
+		nxt, ok := c.oooBuf[c.nextRxSeq]
+		if !ok || c.rxReady.Len()+len(nxt) > arqRxHardCap {
+			break
+		}
+		delete(c.oooBuf, c.nextRxSeq)
+		c.rxReady.Write(nxt)
+		c.nextRxSeq++
+	}
+	c.checkOrderedFinLocked()
+}
+
 func (c *arqStreamConn) onPacket(cipherBytes []byte) {
 	if c.closed.Load() {
 		return
@@ -1387,16 +1403,7 @@ func (c *arqStreamConn) onPacket(cipherBytes []byte) {
 			if c.rxReady.Len()+len(data) <= arqRxHardCap {
 				c.rxReady.Write(data)
 				c.nextRxSeq++
-				for {
-					nxt, ok := c.oooBuf[c.nextRxSeq]
-					if !ok || c.rxReady.Len()+len(nxt) > arqRxHardCap {
-						break
-					}
-					delete(c.oooBuf, c.nextRxSeq)
-					c.rxReady.Write(nxt)
-					c.nextRxSeq++
-				}
-				c.checkOrderedFinLocked()
+				c.drainOOOLocked()
 				c.rxCond.Broadcast()
 			}
 		} else if diff > 0 && diff < 64 {
@@ -1450,6 +1457,8 @@ func (c *arqStreamConn) retransmitLoop() {
 
 	for {
 		select {
+		case <-c.closedCh:
+			return
 		case <-c.bus.ctx.Done():
 			_ = c.Close()
 			return
@@ -1493,6 +1502,9 @@ func (c *arqStreamConn) retransmitLoop() {
 				curAck := c.nextRxSeq - 1
 				c.rxMu.Unlock()
 				for _, item := range resend {
+					if c.closed.Load() {
+						return
+					}
 					_ = c.packAndSend(arqFlagDATA, item.seq, curAck, item.data)
 				}
 			}
@@ -1594,6 +1606,10 @@ func (c *arqStreamConn) Write(p []byte) (int, error) {
 func (c *arqStreamConn) Read(p []byte) (int, error) {
 	c.rxMu.Lock()
 	for c.rxReady.Len() == 0 {
+		c.drainOOOLocked()
+		if c.rxReady.Len() > 0 {
+			break
+		}
 		if c.closed.Load() || c.remoteEOF {
 			c.rxMu.Unlock()
 			return 0, io.EOF
@@ -1601,12 +1617,16 @@ func (c *arqStreamConn) Read(p []byte) (int, error) {
 		c.rxCond.Wait()
 	}
 	n, err := c.rxReady.Read(p)
+	c.drainOOOLocked()
 	curWnd := c.rxWindowLocked()
 	curAck := c.nextRxSeq - 1
 	// 接收缓冲被消费后主动补发窗口：否则零窗口期间双方会互等到天荒地老。
-	needUpdate := curWnd > c.lastWndSent && (c.lastWndSent == 0 || curWnd-c.lastWndSent >= 4)
+	advancedAck := int32(curAck-c.lastAckSeqSent) > 0
+	needUpdate := (curWnd > c.lastWndSent && (c.lastWndSent == 0 || curWnd-c.lastWndSent >= 4)) || advancedAck
 	if needUpdate {
 		c.lastWndSent = curWnd
+		c.lastAckSeqSent = curAck
+		c.lastAckAtNano = time.Now().UnixNano()
 	}
 	eofDone := c.remoteEOF && c.rxReady.Len() == 0
 	c.rxMu.Unlock()
@@ -1622,6 +1642,9 @@ func (c *arqStreamConn) Read(p []byte) (int, error) {
 func (c *arqStreamConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
+		if c.closedCh != nil {
+			close(c.closedCh)
+		}
 		if c.unsub != nil {
 			c.unsub()
 		}

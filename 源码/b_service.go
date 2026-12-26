@@ -26,7 +26,7 @@ const (
 )
 
 func LocalCapabilities() []string {
-	return []string{CapPullV2, CapAbortV1, CapTakeoverV1, CapTarV1, CapUploadGuardV1, CapBackupTxV1, CapOnlineRollbackV1}
+	return []string{CapPullV2, CapAbortV1, CapTakeoverV1, CapTarV1, CapUploadGuardV1, CapBackupTxV1, CapOnlineRollbackV1, CapSyncManifestV1}
 }
 
 func newRandomClientID() string {
@@ -82,6 +82,7 @@ type EndpointController struct {
 	receiver         *TransferReceiver
 	downloader       *DownloadManager
 	archiver         *ArchiveManager
+	syncMgr          *SyncManager
 	activeSession    *MuxSession
 	activeClientID   string
 	activeAttemptSeq uint64
@@ -137,9 +138,44 @@ func (e *EndpointController) PreApproveReceiveOnly(box *FSBox) {
 	e.mode = EndpointModeReceiveOnly
 	e.box = box
 	e.receiver = NewTransferReceiver(box, e.audit, e.onLog)
-	e.downloader = NewDownloadManager(box, e.audit)
-	e.archiver = NewArchiveManager(box)
+	e.downloader = nil
+	e.archiver = nil
+	e.syncMgr = NewSyncManager(box, e.receiver, e.audit, e.onLog)
 	e.approved = true
+}
+
+func (e *EndpointController) SetSyncConfirmHandler(fn SyncConfirmFunc) {
+	if e == nil {
+		return
+	}
+	e.mu.RLock()
+	sm := e.syncMgr
+	e.mu.RUnlock()
+	if sm != nil {
+		sm.SetConfirmHandler(fn)
+	}
+}
+
+func (e *EndpointController) SetSyncExitWatch(w *exitWatchController) {
+	if e == nil {
+		return
+	}
+	e.mu.RLock()
+	sm := e.syncMgr
+	e.mu.RUnlock()
+	if sm != nil {
+		sm.SetExitWatch(w)
+	}
+}
+
+func (e *EndpointController) currentSyncManager() *SyncManager {
+	if e == nil {
+		return nil
+	}
+	e.mu.RLock()
+	sm := e.syncMgr
+	e.mu.RUnlock()
+	return sm
 }
 
 // Close 严格五步原子撤销序列：
@@ -169,6 +205,7 @@ func (e *EndpointController) Close() {
 
 	recvAbort := e.receiver
 	dlAbort := e.downloader
+	syncAbort := e.syncMgr
 	e.mu.Unlock()
 
 	if e.cancel != nil {
@@ -179,6 +216,9 @@ func (e *EndpointController) Close() {
 	}
 	if dlAbort != nil {
 		dlAbort.AbortAll()
+	}
+	if syncAbort != nil {
+		syncAbort.Abort()
 	}
 	closeErr := errors.New("被操控端已关闭会话")
 	for _, s := range allSessions {
@@ -197,6 +237,8 @@ func (e *EndpointController) Close() {
 	e.downloader = nil
 	arc := e.archiver
 	e.archiver = nil
+	syncMgr := e.syncMgr
+	e.syncMgr = nil
 	box := e.box
 	e.box = nil
 	e.mu.Unlock()
@@ -209,6 +251,9 @@ func (e *EndpointController) Close() {
 	}
 	if arc != nil {
 		arc.CloseAll()
+	}
+	if syncMgr != nil {
+		syncMgr.Close()
 	}
 	if box != nil {
 		recID := box.BackupSessionID()
@@ -271,7 +316,7 @@ func (e *EndpointController) BindSession(sess *MuxSession, ackRouter *ChunkAckRo
 				return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: msg}
 			}
 			defer e.inFlight.Done()
-			if e.lease != nil && (cf.TransferID != e.lease.task.File.TID || !e.lease.active()) {
+			if e.lease != nil && !e.lease.allowChunk(cf.TransferID) {
 				return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, Error: "分块不属于当前托管任务"}
 			}
 			return recv.HandleChunk(cf)
@@ -581,7 +626,9 @@ func (e *EndpointController) RollbackCurrentSession(actor string, allowForce boo
 
 func isReceiveOnlyAllowedMethod(method string) bool {
 	switch method {
-	case "transfer.init", "transfer.commit", "transfer.abort", "transfer.heartbeat":
+	case "transfer.init", "transfer.commit", "transfer.abort", "transfer.heartbeat",
+		"transfer.sync_plan", "transfer.sync_hash", "transfer.sync_approve",
+		"transfer.small_batch", "transfer.sync_finish":
 		return true
 	default:
 		return false
@@ -622,7 +669,7 @@ func (e *EndpointController) handleAccessRequest(sess *MuxSession, body json.Raw
 	// 场景 A：大文件接收专线模式（预授权单向接收目录）
 	if curMode == EndpointModeReceiveOnly {
 		if e.leaseSetup != nil || e.lease != nil {
-			localCaps = append(localCaps, leaseCap)
+			localCaps = append(localCaps, leaseCap, leaseSyncCap)
 			if e.leaseSetup != nil {
 				localCaps = append(localCaps, leaseRequiredCap)
 			}
@@ -880,7 +927,7 @@ func (e *EndpointController) handleRPC(sess *MuxSession, method string, body jso
 
 	if mode == EndpointModeReceiveOnly {
 		if e.lease != nil {
-			return e.lease.rpc(e.ctx, sess, recv, method, body)
+			return e.lease.rpcWithSync(e.ctx, sess, recv, e.currentSyncManager(), method, body)
 		}
 		if e.leaseSetup != nil {
 			if method == "transfer.offer" || method == "transfer.activate" {
@@ -889,7 +936,9 @@ func (e *EndpointController) handleRPC(sess *MuxSession, method string, body jso
 			if e.leaseSetup.switched.Load() {
 				return nil, errors.New("即将切换至独立托管通道")
 			}
-			return nil, errors.New("接收方已选择三小时托管，请双方选择相同的传输模式")
+			if method != "transfer.sync_plan" && method != "transfer.sync_hash" {
+				return nil, errors.New("接收方已选择三小时托管，请双方选择相同的传输模式")
+			}
 		}
 	}
 	if mode == EndpointModeReceiveOnly && !isReceiveOnlyAllowedMethod(method) {
@@ -1253,6 +1302,13 @@ func (e *EndpointController) handleRPC(sess *MuxSession, method string, body jso
 		if mode == EndpointModeReceiveOnly && req.TargetSHA != "" {
 			return nil, errors.New("大文件接收专线不支持项目回传")
 		}
+		if mode == EndpointModeReceiveOnly && req.SyncID != "" {
+			if sm := e.currentSyncManager(); sm != nil {
+				if err := sm.ValidateInit(req); err != nil {
+					return nil, err
+				}
+			}
+		}
 		return recv.HandleInitWithSession(sess, req)
 
 	case "transfer.commit":
@@ -1277,6 +1333,63 @@ func (e *EndpointController) handleRPC(sess *MuxSession, method string, body jso
 		}
 		err := recv.HandleHeartbeat(sess, req)
 		return map[string]bool{"ok": err == nil}, err
+
+	case "transfer.sync_plan":
+		sm := e.currentSyncManager()
+		if mode != EndpointModeReceiveOnly || sm == nil {
+			return nil, errors.New("当前会话未启用增量同步引擎")
+		}
+		var req SyncPlanReq
+		if err := json.Unmarshal(body, &req); err != nil {
+			return nil, err
+		}
+		rep, err := sm.HandlePlan(req)
+		e.logOp("transfer.sync_plan", fmt.Sprintf("%d items", len(req.Items)), "增量同步预检", err)
+		return rep, err
+
+	case "transfer.sync_hash":
+		sm := e.currentSyncManager()
+		if mode != EndpointModeReceiveOnly || sm == nil {
+			return nil, errors.New("当前会话未启用增量同步引擎")
+		}
+		var req SyncHashReq
+		if err := json.Unmarshal(body, &req); err != nil {
+			return nil, err
+		}
+		return sm.HandleHash(e.ctx, sess, req)
+
+	case "transfer.sync_approve":
+		sm := e.currentSyncManager()
+		if mode != EndpointModeReceiveOnly || sm == nil {
+			return nil, errors.New("当前会话未启用增量同步引擎")
+		}
+		var req SyncApproveReq
+		if err := json.Unmarshal(body, &req); err != nil {
+			return nil, err
+		}
+		return sm.HandleApprove(e.ctx, sess, req)
+
+	case "transfer.small_batch":
+		sm := e.currentSyncManager()
+		if mode != EndpointModeReceiveOnly || sm == nil {
+			return nil, errors.New("当前会话未启用增量同步引擎")
+		}
+		var req SmallBatchReq
+		if err := json.Unmarshal(body, &req); err != nil {
+			return nil, err
+		}
+		return sm.HandleSmallBatch(e.ctx, sess, req)
+
+	case "transfer.sync_finish":
+		sm := e.currentSyncManager()
+		if mode != EndpointModeReceiveOnly || sm == nil {
+			return nil, errors.New("当前会话未启用增量同步引擎")
+		}
+		var req SyncFinishReq
+		if err := json.Unmarshal(body, &req); err != nil {
+			return nil, err
+		}
+		return sm.HandleFinish(req)
 
 	default:
 		return nil, fmt.Errorf("未知的远程操作指令：%s", method)

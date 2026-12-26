@@ -396,3 +396,165 @@ func TestRelayRoomTrafficQuotaCutoff(t *testing.T) {
 	}
 	t.Fatal("expected room to be cleaned up after traffic quota cutoff")
 }
+
+func TestRelayAuthorizeRequestSHA256(t *testing.T) {
+	hub := newRelayHubWithToken("relay-secret-token-2026")
+
+	cases := []struct {
+		name   string
+		header map[string]string
+		want   bool
+	}{
+		{
+			name:   "exact X-Relay-Token",
+			header: map[string]string{"X-Relay-Token": "  relay-secret-token-2026  "},
+			want:   true,
+		},
+		{
+			name:   "exact Authorization Bearer",
+			header: map[string]string{"Authorization": "bearer relay-secret-token-2026"},
+			want:   true,
+		},
+		{
+			name:   "wrong same length",
+			header: map[string]string{"X-Relay-Token": "relay-secret-token-9999"},
+			want:   false,
+		},
+		{
+			name:   "wrong shorter length",
+			header: map[string]string{"X-Relay-Token": "short"},
+			want:   false,
+		},
+		{
+			name:   "wrong longer length",
+			header: map[string]string{"Authorization": "Bearer relay-secret-token-2026-extra"},
+			want:   false,
+		},
+		{
+			name:   "non-bearer scheme",
+			header: map[string]string{"Authorization": "Basic cmVsYXk="},
+			want:   false,
+		},
+		{
+			name:   "missing token",
+			header: nil,
+			want:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/relay/room_sha256_auth_01/a", nil)
+		for k, v := range tc.header {
+			req.Header.Set(k, v)
+		}
+		if got := hub.authorizeRequest(req); got != tc.want {
+			t.Errorf("%s: authorizeRequest() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// 验证 HTTP 端到端对不同长度/非法令牌统一返回 401 且拒绝升级
+	srv := httptest.NewServer(newRelayHandler(hub))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	for _, bad := range []string{"", "x", "relay-secret-token-2026-longer"} {
+		hdrs := map[string]string{}
+		if bad != "" {
+			hdrs["X-Relay-Token"] = bad
+		}
+		if c, err := ws.DialWithHeaders(ctx, srv.URL+"/relay/room_sha256_auth_02/a", 2*time.Second, hdrs); err == nil {
+			_ = c.Close()
+			t.Fatalf("expected dial with bad token %q to fail", bad)
+		}
+	}
+	good, err := ws.DialWithHeaders(ctx, srv.URL+"/relay/room_sha256_auth_02/a", 2*time.Second, map[string]string{
+		"Authorization": "Bearer relay-secret-token-2026",
+	})
+	if err != nil {
+		t.Fatalf("expected Bearer token dial to succeed: %v", err)
+	}
+	_ = good.Close()
+}
+
+func TestRelayPendingPreSendRejectedAndCleanedUp(t *testing.T) {
+	hub := newRelayHub()
+	defer hub.closeAll()
+
+	srv := httptest.NewServer(newRelayHandler(hub))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	roomID := "room_presend_dos_01"
+	caBad, err := ws.Dial(ctx, srv.URL+"/relay/"+roomID+"/a", 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial role a failed: %v", err)
+	}
+	defer caBad.Close()
+
+	// 在未收到 RA05READY 配对前提前向中继狂发数据：必须立即拒绝并关闭连接、释放房间与 pendingIP
+	flood := bytes.Repeat([]byte("A"), 16*1024)
+	for i := 0; i < 32; i++ {
+		if _, wErr := caBad.Write(flood); wErr != nil {
+			break
+		}
+	}
+	var sink [1]byte
+	caBad.SetIdleReadTimeout(2 * time.Second)
+	if _, rErr := caBad.Read(sink[:]); rErr == nil {
+		t.Fatal("expected server to close connection on pre-pair data before RA05READY")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	cleaned := false
+	for time.Now().Before(deadline) {
+		hub.mu.Lock()
+		_, exists := hub.rooms[roomID]
+		pendingCnt := len(hub.pendingIP)
+		hub.mu.Unlock()
+		if !exists && pendingCnt == 0 {
+			cleaned = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !cleaned {
+		t.Fatal("pending room/IP was not cleaned up after pre-pair illegal data")
+	}
+
+	// 随后正常配对同一房间必须丝滑可用
+	bErrCh := make(chan error, 1)
+	go func() {
+		cb, dErr := ws.Dial(ctx, srv.URL+"/relay/"+roomID+"/b", 2*time.Second)
+		if dErr != nil {
+			bErrCh <- dErr
+			return
+		}
+		defer cb.Close()
+		var ready [len(readyMessage)]byte
+		if _, rErr := io.ReadFull(cb, ready[:]); rErr != nil {
+			bErrCh <- rErr
+			return
+		}
+		_, wErr := cb.Write([]byte("clean-ok"))
+		bErrCh <- wErr
+	}()
+
+	caGood, err := ws.Dial(ctx, srv.URL+"/relay/"+roomID+"/a", 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial fresh role a failed: %v", err)
+	}
+	defer caGood.Close()
+	var ready [len(readyMessage)]byte
+	if _, err := io.ReadFull(caGood, ready[:]); err != nil || string(ready[:]) != readyMessage {
+		t.Fatalf("unexpected ready marker: %q err=%v", ready, err)
+	}
+	var got [8]byte
+	if _, err := io.ReadFull(caGood, got[:]); err != nil || string(got[:]) != "clean-ok" {
+		t.Fatalf("unexpected payload after pre-send cleanup: %q err=%v", got, err)
+	}
+	if err := <-bErrCh; err != nil {
+		t.Fatalf("role b failed: %v", err)
+	}
+}

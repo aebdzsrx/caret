@@ -25,7 +25,30 @@ const (
 	maxTransferChunks     = 4_000_000        // 支持最高约 4 TiB 文件（1 MiB 分块），位图上限仅 500 KiB
 	transferChunkLease    = 90 * time.Second // 分块接收阶段空闲租约
 	transferTargetMissing = "-"
+	fileLockedErrPrefix   = "FILE_LOCKED: "
 )
+
+var flateReaderPool sync.Pool
+
+func clearReadOnlyInRoot(root *os.Root, rel string) func() {
+	if root == nil || rel == "" {
+		return func() {}
+	}
+	st, err := root.Lstat(rel)
+	if err != nil || !st.Mode().IsRegular() {
+		return func() {}
+	}
+	perm := st.Mode().Perm()
+	if perm&0200 != 0 {
+		return func() {}
+	}
+	if err := root.Chmod(rel, perm|0600); err != nil {
+		return func() {}
+	}
+	return func() {
+		_ = root.Chmod(rel, perm)
+	}
+}
 
 var ErrRemoteFileConflict = errors.New("远端文件与拉取时的版本冲突")
 
@@ -49,16 +72,18 @@ func validTransferSHA(value string) bool {
 
 // TransferInitReq 初始化或恢复一次大文件传输任务。
 type TransferInitReq struct {
-	TransferID  [16]byte `json:"tid"`
-	FileName    string   `json:"file_name"`
-	DestRelPath string   `json:"dest_path,omitempty"`
-	FileSize    int64    `json:"file_size"`
-	BlockSize   int      `json:"block_size"`
-	TotalChunks uint32   `json:"total_chunks"`
-	FileMode    uint32   `json:"file_mode,omitempty"`
-	Fingerprint string   `json:"fingerprint"`
-	CommitSHA   string   `json:"commit_sha256,omitempty"`
-	TargetSHA   string   `json:"target_sha256,omitempty"`
+	TransferID     [16]byte `json:"tid"`
+	FileName       string   `json:"file_name"`
+	DestRelPath    string   `json:"dest_path,omitempty"`
+	FileSize       int64    `json:"file_size"`
+	BlockSize      int      `json:"block_size"`
+	TotalChunks    uint32   `json:"total_chunks"`
+	FileMode       uint32   `json:"file_mode,omitempty"`
+	Fingerprint    string   `json:"fingerprint"`
+	CommitSHA      string   `json:"commit_sha256,omitempty"`
+	TargetSHA      string   `json:"target_sha256,omitempty"`
+	SyncID         string   `json:"sync_id,omitempty"`
+	ConflictPolicy string   `json:"conflict_policy,omitempty"`
 }
 
 // TransferInitReply 返回接收端持久化的实际块大小与已完成块位图（Bitmap）。
@@ -127,6 +152,8 @@ type activeReceiveJob struct {
 	fileMode       os.FileMode
 	fingerprint    string
 	targetSHA      string
+	syncID         string
+	conflictPolicy string
 	bitmap         []byte
 	doneChunks     uint32
 	chunksSinceS   int
@@ -187,19 +214,36 @@ type completedReceiveJob struct {
 
 // TransferReceiver 管理接收端所有正在进行或待断点恢复的大文件落盘任务，全流程运行在 *os.Root 内核沙箱内，并内置断线与空闲句柄自回收。
 type TransferReceiver struct {
-	consoleProgress bool
-	leaseOnly       bool // 托管任务只允许原子新建，绝不替换本地同名文件。
-	mu              sync.Mutex
-	box             *FSBox
-	audit           *AuditLogger
-	jobs            map[[16]byte]*activeReceiveJob
-	watched         map[*MuxSession]bool
-	backedUp        map[string]bool
-	recent          []completedReceiveJob
-	closed          bool
-	closeCh         chan struct{}
-	closeOnce       sync.Once
-	onEvent         func(string)
+	consoleProgress  bool
+	leaseOnly        bool // 托管任务只允许原子新建，绝不替换本地同名文件。
+	mu               sync.Mutex
+	box              *FSBox
+	audit            *AuditLogger
+	jobs             map[[16]byte]*activeReceiveJob
+	watched          map[*MuxSession]bool
+	backedUp         map[string]bool
+	recent           []completedReceiveJob
+	closed           bool
+	closeCh          chan struct{}
+	closeOnce        sync.Once
+	onEvent          func(string)
+	beforeSyncCommit func(root *os.Root, syncID, relFinal, policy string) (backupPath string, handled bool, err error)
+	afterSyncCommit  func(syncID, relFinal, finalSHA string)
+}
+
+// SetSyncBackupHooks 注册同步落盘前后的统一回滚留底钩子。
+// beforeCommitBackup 若在提交前需要由同步回滚仓留底，返回 handled=true；如果目标原件已留底或新建登记完成，backupPath 为备份标识。
+func (r *TransferReceiver) SetSyncBackupHooks(
+	before func(root *os.Root, syncID, relFinal, policy string) (backupPath string, handled bool, err error),
+	after func(syncID, relFinal, finalSHA string),
+) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.beforeSyncCommit = before
+	r.afterSyncCommit = after
+	r.mu.Unlock()
 }
 
 func NewTransferReceiver(box *FSBox, audit *AuditLogger, onEvent func(string)) *TransferReceiver {
@@ -282,6 +326,7 @@ func (r *TransferReceiver) parkOrReleaseJob(job *activeReceiveJob, closedSess *M
 	}
 	if job.partFile != nil {
 		if !job.aborted {
+			_ = job.partFile.Sync()
 			_ = job.saveMetaLocked()
 		}
 		_ = job.partFile.Close()
@@ -325,6 +370,7 @@ func (r *TransferReceiver) reapIdleJobs(now time.Time) {
 		}
 		if job.partFile != nil {
 			if !job.aborted {
+				_ = job.partFile.Sync()
 				_ = job.saveMetaLocked()
 			}
 			_ = job.partFile.Close()
@@ -383,6 +429,7 @@ func (r *TransferReceiver) CloseAll() {
 		}
 		if job.partFile != nil {
 			if !job.aborted {
+				_ = job.partFile.Sync()
 				_ = job.saveMetaLocked()
 			}
 			_ = job.partFile.Close()
@@ -408,9 +455,34 @@ func expectedChunkTotal(fileSize int64, blockSize int) (uint32, error) {
 	return uint32(chunks), nil
 }
 
+func (r *TransferReceiver) waitCommitSettle(job *activeReceiveJob, maxWait time.Duration) {
+	if job == nil || maxWait <= 0 {
+		return
+	}
+	job.mu.Lock()
+	if job.committing && !job.aborted && job.committed == nil {
+		deadline := time.Now().Add(maxWait)
+		timer := time.AfterFunc(maxWait, func() {
+			job.mu.Lock()
+			job.writeCond.Broadcast()
+			job.mu.Unlock()
+		})
+		for job.committing && !job.aborted && job.committed == nil && time.Now().Before(deadline) {
+			job.writeCond.Wait()
+		}
+		timer.Stop()
+	}
+	job.mu.Unlock()
+}
+
 func (r *TransferReceiver) HandleInitWithSession(sess *MuxSession, req TransferInitReq) (TransferInitReply, error) {
 	if req.TargetSHA != "" && req.TargetSHA != transferTargetMissing && !validTransferSHA(req.TargetSHA) {
 		return TransferInitReply{}, errors.New("远端基线 SHA-256 无效")
+	}
+	switch req.ConflictPolicy {
+	case "", "create_only", "overwrite_backup", "overwrite":
+	default:
+		return TransferInitReply{}, fmt.Errorf("不支持的文件覆盖策略：%s", req.ConflictPolicy)
 	}
 	wantChunks, err := expectedChunkTotal(req.FileSize, req.BlockSize)
 	if err != nil {
@@ -479,6 +551,14 @@ func (r *TransferReceiver) HandleInitWithSession(sess *MuxSession, req TransferI
 			}
 			r.mu.Unlock()
 
+			r.waitCommitSettle(pathConflict, 3*time.Second)
+			r.mu.Lock()
+			stillInJobs := r.jobs != nil && r.jobs[pathConflict.tid] == pathConflict
+			r.mu.Unlock()
+			if !stillInJobs {
+				continue
+			}
+
 			// 存在另一个不同指纹/TransferID 的同名目标任务：若其已取消、原会话已断或租约过期，排空在途写后安全清理覆盖。
 			if !r.tryReclaimConflictJob(pathConflict, true) {
 				cleanupRoot()
@@ -492,9 +572,12 @@ func (r *TransferReceiver) HandleInitWithSession(sess *MuxSession, req TransferI
 		sameSpec := sameTransferPath(finalDisplay, existing.finalDisplay) &&
 			req.FileSize == existing.fileSize &&
 			req.Fingerprint == existing.fingerprint &&
-			strings.EqualFold(req.TargetSHA, existing.targetSHA)
+			strings.EqualFold(req.TargetSHA, existing.targetSHA) &&
+			req.SyncID == existing.syncID &&
+			req.ConflictPolicy == existing.conflictPolicy
 
 		if !sameSpec {
+			r.waitCommitSettle(existing, 3*time.Second)
 			if !r.tryReclaimConflictJob(existing, true) {
 				cleanupRoot()
 				return TransferInitReply{}, errors.New("已有同一传输编号的任务正在处理其他文件或目标路径")
@@ -503,6 +586,18 @@ func (r *TransferReceiver) HandleInitWithSession(sess *MuxSession, req TransferI
 		}
 
 		existing.mu.Lock()
+		if existing.committing {
+			deadline := time.Now().Add(3 * time.Second)
+			timer := time.AfterFunc(3*time.Second, func() {
+				existing.mu.Lock()
+				existing.writeCond.Broadcast()
+				existing.mu.Unlock()
+			})
+			for existing.committing && !existing.aborted && existing.committed == nil && time.Now().Before(deadline) {
+				existing.writeCond.Wait()
+			}
+			timer.Stop()
+		}
 		if existing.committed != nil {
 			committed := *existing.committed
 			reply := TransferInitReply{
@@ -516,10 +611,26 @@ func (r *TransferReceiver) HandleInitWithSession(sess *MuxSession, req TransferI
 			cleanupRoot()
 			return reply, nil
 		}
+		if existing.committing {
+			existing.mu.Unlock()
+			cleanupRoot()
+			return TransferInitReply{}, errors.New("文件正在进行后台整文件校验，请稍后重试")
+		}
 		if existing.aborted || existing.partFile == nil {
 			existing.mu.Unlock()
 			_ = r.tryReclaimConflictJob(existing, false)
 			continue
+		}
+		if req.ConflictPolicy == "create_only" && existing.root != nil {
+			if _, lErr := existing.root.Lstat(existing.relFinal); lErr == nil {
+				existing.mu.Unlock()
+				cleanupRoot()
+				return TransferInitReply{}, errors.New("目标文件已存在，已按不覆盖策略跳过")
+			} else if !errors.Is(lErr, os.ErrNotExist) {
+				existing.mu.Unlock()
+				cleanupRoot()
+				return TransferInitReply{}, fmt.Errorf("检查目标文件失败：%w", lErr)
+			}
 		}
 		if sess != nil {
 			existing.ownerSess = sess
@@ -594,6 +705,7 @@ func (r *TransferReceiver) HandleAbort(sess *MuxSession, req TransferAbortReq) e
 		job.writeCond.Wait()
 	}
 	if job.partFile != nil {
+		_ = job.partFile.Sync()
 		_ = job.saveMetaLocked()
 		_ = job.partFile.Close()
 		job.partFile = nil
@@ -665,6 +777,13 @@ func (r *TransferReceiver) startJobLocked(
 					return TransferInitReply{TransferID: req.TransferID, TargetPath: finalDisplay, Committed: &recent.reply}, nil
 				}
 			}
+		}
+	}
+	if req.ConflictPolicy == "create_only" {
+		if _, lErr := root.Lstat(nativeFinal); lErr == nil {
+			return TransferInitReply{}, errors.New("目标文件已存在，已按不覆盖策略跳过")
+		} else if !errors.Is(lErr, os.ErrNotExist) {
+			return TransferInitReply{}, fmt.Errorf("检查目标文件失败：%w", lErr)
 		}
 	}
 
@@ -752,30 +871,32 @@ func (r *TransferReceiver) startJobLocked(
 		initStep = int((uint64(doneCount) * 5) / uint64(totalChunks))
 	}
 	job := &activeReceiveJob{
-		tid:           req.TransferID,
-		ownerSess:     sess,
-		root:          root,
-		ownRoot:       ownRoot,
-		destVirtPath:  destVirtPath,
-		relFinal:      nativeFinal,
-		relPart:       relPart,
-		relMeta:       relMeta,
-		externalPart:  externalPart,
-		finalDisplay:  finalDisplay,
-		partFile:      pf,
-		fileSize:      req.FileSize,
-		blockSize:     blockSize,
-		totalChunks:   totalChunks,
-		fileMode:      perm,
-		fingerprint:   req.Fingerprint,
-		targetSHA:     req.TargetSHA,
-		bitmap:        bitmap,
-		doneChunks:    doneCount,
-		lastSave:      now,
-		lastActive:    now,
-		lastEventLog:  now,
-		lastEventStep: initStep,
-		abortCh:       make(chan struct{}),
+		tid:            req.TransferID,
+		ownerSess:      sess,
+		root:           root,
+		ownRoot:        ownRoot,
+		destVirtPath:   destVirtPath,
+		relFinal:       nativeFinal,
+		relPart:        relPart,
+		relMeta:        relMeta,
+		externalPart:   externalPart,
+		finalDisplay:   finalDisplay,
+		partFile:       pf,
+		fileSize:       req.FileSize,
+		blockSize:      blockSize,
+		totalChunks:    totalChunks,
+		fileMode:       perm,
+		fingerprint:    req.Fingerprint,
+		targetSHA:      req.TargetSHA,
+		syncID:         req.SyncID,
+		conflictPolicy: req.ConflictPolicy,
+		bitmap:         bitmap,
+		doneChunks:     doneCount,
+		lastSave:       now,
+		lastActive:     now,
+		lastEventLog:   now,
+		lastEventStep:  initStep,
+		abortCh:        make(chan struct{}),
 	}
 	job.lastEventBytes = job.receivedBytes()
 	job.writeCond = sync.NewCond(&job.mu)
@@ -827,9 +948,21 @@ func (r *TransferReceiver) HandleChunk(cf ChunkFrame) ChunkAck {
 
 	var raw []byte
 	if cf.Compressed {
-		fr := flate.NewReader(bytes.NewReader(cf.Data))
+		var fr io.ReadCloser
+		if pooled := flateReaderPool.Get(); pooled != nil {
+			if resetter, ok := pooled.(flate.Resetter); ok && resetter.Reset(bytes.NewReader(cf.Data), nil) == nil {
+				fr = pooled.(io.ReadCloser)
+			}
+		}
+		if fr == nil {
+			fr = flate.NewReader(bytes.NewReader(cf.Data))
+		}
 		dec, err := io.ReadAll(io.LimitReader(fr, wantLen+1))
 		_ = fr.Close()
+		if resetter, ok := fr.(flate.Resetter); ok {
+			_ = resetter.Reset(bytes.NewReader(nil), nil)
+			flateReaderPool.Put(fr)
+		}
 		if err != nil || int64(len(dec)) != wantLen {
 			return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "分块解压校验失败"}
 		}
@@ -875,10 +1008,12 @@ func (r *TransferReceiver) HandleChunk(cf ChunkFrame) ChunkAck {
 		job.mu.Unlock()
 		return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "传输任务已取消"}
 	}
+	markedNew := false
 	if !hasBit(job.bitmap, cf.Index) {
 		setBit(job.bitmap, cf.Index)
 		job.doneChunks++
 		job.chunksSinceS++
+		markedNew = true
 	}
 	now := time.Now()
 	job.lastActive = now
@@ -906,15 +1041,25 @@ func (r *TransferReceiver) HandleChunk(cf ChunkFrame) ChunkAck {
 	if job.chunksSinceS >= 16 || now.Sub(job.lastSave) >= 1500*time.Millisecond || job.doneChunks == job.totalChunks {
 		if job.partFile != nil {
 			if syncErr := job.partFile.Sync(); syncErr != nil {
-				clearBit(job.bitmap, cf.Index)
-				job.doneChunks--
+				if markedNew {
+					clearBit(job.bitmap, cf.Index)
+					job.doneChunks--
+					if job.chunksSinceS > 0 {
+						job.chunksSinceS--
+					}
+				}
 				job.mu.Unlock()
 				return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "磁盘同步失败，请重试该分块：" + syncErr.Error()}
 			}
 		}
 		if err := job.saveMetaLocked(); err != nil {
-			clearBit(job.bitmap, cf.Index)
-			job.doneChunks--
+			if markedNew {
+				clearBit(job.bitmap, cf.Index)
+				job.doneChunks--
+				if job.chunksSinceS > 0 {
+					job.chunksSinceS--
+				}
+			}
 			job.mu.Unlock()
 			return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, Error: "无法保存续传进度：" + err.Error()}
 		}
@@ -929,11 +1074,26 @@ func (r *TransferReceiver) HandleChunk(cf ChunkFrame) ChunkAck {
 	return ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: true}
 }
 
+func (r *TransferReceiver) withBoxPathLock(job *activeReceiveJob, fn func() error) error {
+	if r.box != nil {
+		key := r.box.commitLockKey(job.root, job.destVirtPath, job.relFinal)
+		r.box.treeMu.RLock()
+		unlockPath := r.box.lockPath(key)
+		defer func() {
+			unlockPath()
+			r.box.treeMu.RUnlock()
+		}()
+	}
+	return fn()
+}
+
 func (r *TransferReceiver) HandleCommitWithContext(ctx context.Context, sess *MuxSession, req TransferCommitReq) (TransferCommitReply, error) {
 	r.mu.Lock()
 	job := r.jobs[req.TransferID]
 	bakKey := ""
 	preserveExistingBak := false
+	beforeHook := r.beforeSyncCommit
+	afterHook := r.afterSyncCommit
 	if job != nil {
 		bakKey = normTransferBackupKey(job.finalDisplay)
 		preserveExistingBak = r.backedUp[bakKey]
@@ -1021,14 +1181,33 @@ func (r *TransferReceiver) HandleCommitWithContext(ctx context.Context, sess *Mu
 	closeErr := job.partFile.Close()
 	job.partFile = nil
 	var backupDisplay string
+	var handledByHook bool
 	var info os.FileInfo
 	if closeErr == nil {
 		var relBak string
+		var hookBackupPath string
 		if job.externalPart != "" {
 			info, closeErr = r.box.commitStagedRollbackUpload(ctx, sessDone, job, actualHex)
-		} else if r.leaseOnly {
+		} else if r.leaseOnly && job.syncID == "" && job.conflictPolicy == "" {
 			info, closeErr = commitProjectFile(ctx, sessDone, job.root, job.relPart, job.relFinal, 0600, transferTargetMissing, actualHex)
-		} else if job.targetSHA != "" || r.box != nil {
+		} else if job.targetSHA != "" {
+			// 通过 FSBox 两级路径协调锁原子替换落盘，防止与并发 Edit/Delete/Move 踩踏
+			relBak, info, closeErr = r.box.commitReceivedPart(ctx, sessDone, job.root, job.destVirtPath, job.relPart, job.relFinal, job.fileMode, job.targetSHA, actualHex, preserveExistingBak)
+		} else if job.syncID != "" || job.conflictPolicy != "" {
+			if r.box != nil && r.box.fullBackup != nil && beforeHook == nil && job.conflictPolicy != "create_only" {
+				relBak, info, closeErr = r.box.commitReceivedPart(ctx, sessDone, job.root, job.destVirtPath, job.relPart, job.relFinal, job.fileMode, "", actualHex, preserveExistingBak)
+			} else {
+				closeErr = r.withBoxPathLock(job, func() error {
+					var cErr error
+					hookBackupPath, handledByHook, relBak, info, cErr = replaceReceivedFileWithSyncPolicy(
+						job.root, job.relPart, job.relFinal, job.fileMode,
+						job.conflictPolicy, job.syncID, actualHex, preserveExistingBak,
+						beforeHook, afterHook,
+					)
+					return cErr
+				})
+			}
+		} else if r.box != nil {
 			// 通过 FSBox 两级路径协调锁原子替换落盘，防止与并发 Edit/Delete/Move 踩踏
 			relBak, info, closeErr = r.box.commitReceivedPart(ctx, sessDone, job.root, job.destVirtPath, job.relPart, job.relFinal, job.fileMode, job.targetSHA, actualHex, preserveExistingBak)
 		} else {
@@ -1041,11 +1220,20 @@ func (r *TransferReceiver) HandleCommitWithContext(ctx context.Context, sess *Mu
 				}
 			}
 		}
-		if relBak != "" {
+		if handledByHook {
+			backupDisplay = hookBackupPath
+		} else if relBak != "" {
 			backupDisplay = job.finalDisplay + ".assist.bak"
 		}
 	}
 	if closeErr != nil {
+		locked := isTargetFileLockedError(job.root, job.relFinal, closeErr)
+		if locked {
+			if !isFileLockedError(closeErr) {
+				closeErr = wrapCommitLockedOrFail(job.root, "提交目标文件失败", job.relFinal, closeErr)
+			}
+			_ = job.saveMetaLocked()
+		}
 		var reopenErr error
 		if job.externalPart != "" {
 			job.partFile, reopenErr = os.OpenFile(job.externalPart, os.O_RDWR, 0)
@@ -1053,7 +1241,9 @@ func (r *TransferReceiver) HandleCommitWithContext(ctx context.Context, sess *Mu
 			job.partFile, reopenErr = job.root.OpenFile(job.relPart, os.O_RDWR, 0)
 		}
 		if reopenErr != nil {
-			job.removeGuardedPart()
+			if !locked {
+				job.removeGuardedPart()
+			}
 			job.closeRootIfOwned()
 			job.mu.Unlock()
 			r.mu.Lock()
@@ -1089,7 +1279,7 @@ func (r *TransferReceiver) HandleCommitWithContext(ctx context.Context, sess *Mu
 	if r.jobs != nil {
 		delete(r.jobs, job.tid)
 	}
-	if backupDisplay != "" && r.backedUp != nil {
+	if !handledByHook && backupDisplay != "" && r.backedUp != nil {
 		r.backedUp[bakKey] = true
 	}
 	if !r.closed {
@@ -1254,14 +1444,173 @@ func commitProjectFile(ctx context.Context, sessDone <-chan struct{}, root *os.R
 			if errors.Is(err, os.ErrExist) {
 				return nil, ErrRemoteFileConflict
 			}
+			if !isHardLinkUnsupported(err) {
+				return nil, err
+			}
+			if _, lErr := root.Lstat(final); lErr == nil {
+				return nil, ErrRemoteFileConflict
+			} else if !errors.Is(lErr, os.ErrNotExist) {
+				return nil, lErr
+			}
+			if rErr := root.Rename(part, final); rErr != nil {
+				return nil, rErr
+			}
+		} else {
+			_ = root.Remove(part)
+		}
+	} else {
+		restoreRO := clearReadOnlyInRoot(root, final)
+		if err := root.Rename(part, final); err != nil {
+			restoreRO()
 			return nil, err
 		}
-		_ = root.Remove(part)
-	} else if err := root.Rename(part, final); err != nil {
-		return nil, err
 	}
 	info, _ := root.Stat(final)
 	return info, nil
+}
+
+func wrapCommitLockedOrFail(root *os.Root, op, relFinal string, err error) error {
+	if isTargetFileLockedError(root, relFinal, err) {
+		return fmt.Errorf("%s目标文件正在被其他程序占用（%s）：%w", fileLockedErrPrefix, relFinal, err)
+	}
+	return fmt.Errorf("%s：%w", op, err)
+}
+
+func statFinalInRoot(root *os.Root, relFinal string) os.FileInfo {
+	if saved, oErr := root.Open(relFinal); oErr == nil {
+		info, _ := saved.Stat()
+		_ = saved.Close()
+		return info
+	}
+	info, _ := root.Stat(relFinal)
+	return info
+}
+
+func publishOverwriteInRoot(root *os.Root, relPart, relFinal string, targetExists bool) error {
+	if !targetExists {
+		return root.Rename(relPart, relFinal)
+	}
+	err := root.Rename(relPart, relFinal)
+	if err == nil {
+		return nil
+	}
+	if !isFileLockedError(err) && !(runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission)) {
+		return err
+	}
+	var suffix [4]byte
+	_, _ = rand.Read(suffix[:])
+	oldTmp := filepath.Join(filepath.Dir(relFinal), ".assist-sync-old-"+hex.EncodeToString(suffix[:]))
+	if mvErr := root.Rename(relFinal, oldTmp); mvErr != nil {
+		return err
+	}
+	if putErr := root.Rename(relPart, relFinal); putErr != nil {
+		_ = root.Rename(oldTmp, relFinal)
+		return putErr
+	}
+	_ = root.Remove(oldTmp)
+	return nil
+}
+
+func replaceReceivedFileWithSyncPolicy(
+	root *os.Root,
+	relPart, relFinal string,
+	mode os.FileMode,
+	policy, syncID, finalSHA string,
+	preserveExistingBak bool,
+	beforeHook func(root *os.Root, syncID, relFinal, policy string) (string, bool, error),
+	afterHook func(syncID, relFinal, finalSHA string),
+) (hookBak string, handled bool, relBak string, info os.FileInfo, err error) {
+	if policy == "create_only" {
+		if _, lErr := root.Lstat(relFinal); lErr == nil {
+			return "", false, "", nil, errors.New("目标文件已存在，已按不覆盖策略跳过")
+		} else if !errors.Is(lErr, os.ErrNotExist) {
+			return "", false, "", nil, fmt.Errorf("检查目标文件失败：%w", lErr)
+		}
+		if beforeHook != nil && syncID != "" {
+			hookBak, handled, err = beforeHook(root, syncID, relFinal, policy)
+			if err != nil {
+				return "", false, "", nil, err
+			}
+		}
+		if mode != 0 {
+			_ = root.Chmod(relPart, mode)
+		}
+		if lErr := root.Link(relPart, relFinal); lErr != nil {
+			if errors.Is(lErr, os.ErrExist) {
+				return "", false, "", nil, errors.New("目标文件已存在，已按不覆盖策略跳过")
+			}
+			if !isHardLinkUnsupported(lErr) {
+				return "", false, "", nil, wrapCommitLockedOrFail(root, "提交目标文件失败", relFinal, lErr)
+			}
+			if _, sErr := root.Lstat(relFinal); sErr == nil {
+				return "", false, "", nil, errors.New("目标文件已存在，已按不覆盖策略跳过")
+			} else if !errors.Is(sErr, os.ErrNotExist) {
+				return "", false, "", nil, fmt.Errorf("检查目标文件失败：%w", sErr)
+			}
+			if rErr := root.Rename(relPart, relFinal); rErr != nil {
+				return "", false, "", nil, wrapCommitLockedOrFail(root, "提交目标文件失败", relFinal, rErr)
+			}
+		} else {
+			_ = root.Remove(relPart)
+		}
+		if handled && afterHook != nil && syncID != "" {
+			afterHook(syncID, relFinal, finalSHA)
+		}
+		return hookBak, handled, "", statFinalInRoot(root, relFinal), nil
+	}
+
+	st, lErr := root.Lstat(relFinal)
+	if lErr == nil && st.IsDir() {
+		return "", false, "", nil, errors.New("提交目标已是目录")
+	}
+	if lErr != nil && !errors.Is(lErr, os.ErrNotExist) {
+		return "", false, "", nil, fmt.Errorf("检查提交目标失败：%w", lErr)
+	}
+	targetExists := lErr == nil
+
+	if beforeHook != nil && syncID != "" {
+		hookBak, handled, err = beforeHook(root, syncID, relFinal, policy)
+		if err != nil {
+			return "", false, "", nil, err
+		}
+	}
+	if handled {
+		restoreRO := func() {}
+		if targetExists {
+			restoreRO = clearReadOnlyInRoot(root, relFinal)
+		}
+		if rErr := publishOverwriteInRoot(root, relPart, relFinal, targetExists); rErr != nil {
+			restoreRO()
+			return "", false, "", nil, wrapCommitLockedOrFail(root, "提交目标文件失败", relFinal, rErr)
+		}
+		if mode != 0 {
+			_ = root.Chmod(relFinal, mode)
+		}
+		if afterHook != nil && syncID != "" {
+			afterHook(syncID, relFinal, finalSHA)
+		}
+		return hookBak, true, "", statFinalInRoot(root, relFinal), nil
+	}
+
+	if policy == "overwrite" {
+		restoreRO := func() {}
+		if targetExists {
+			restoreRO = clearReadOnlyInRoot(root, relFinal)
+		}
+		if rErr := publishOverwriteInRoot(root, relPart, relFinal, targetExists); rErr != nil {
+			restoreRO()
+			return "", false, "", nil, wrapCommitLockedOrFail(root, "提交目标文件失败", relFinal, rErr)
+		}
+	} else {
+		relBak, err = replaceReceivedFileInRootOpt(root, relPart, relFinal, preserveExistingBak)
+		if err != nil {
+			return "", false, "", nil, err
+		}
+	}
+	if mode != 0 {
+		_ = root.Chmod(relFinal, mode)
+	}
+	return "", false, relBak, statFinalInRoot(root, relFinal), nil
 }
 
 func replaceReceivedFileInRoot(root *os.Root, relPart, relFinal string) (string, error) {
@@ -1271,6 +1620,7 @@ func replaceReceivedFileInRoot(root *os.Root, relPart, relFinal string) (string,
 func replaceReceivedFileInRootOpt(root *os.Root, relPart, relFinal string, preserveExistingBak bool) (string, error) {
 	relBackup := ""
 	keptInitialBak := false
+	restoreRO := func() {}
 	st, err := root.Lstat(relFinal)
 	switch {
 	case err == nil:
@@ -1287,12 +1637,20 @@ func replaceReceivedFileInRootOpt(root *os.Root, relPart, relFinal string, prese
 				// 同会话内二次上传覆盖：保留本场会话首次改动前的最初原版 .assist.bak，不冲掉用户真原件。
 				keptInitialBak = true
 			} else {
-				_ = root.Remove(relBackup)
+				restoreBakRO := clearReadOnlyInRoot(root, relBackup)
+				if rmErr := root.Remove(relBackup); rmErr != nil {
+					restoreBakRO()
+					if isTargetFileLockedError(root, relBackup, rmErr) {
+						return "", fmt.Errorf("%s目标文件正在被其他程序占用（%s）：%w", fileLockedErrPrefix, relFinal, rmErr)
+					}
+				}
 			}
 		}
+		restoreRO = clearReadOnlyInRoot(root, relFinal)
 		if !keptInitialBak {
 			if err := root.Rename(relFinal, relBackup); err != nil {
-				return "", fmt.Errorf("备份原目标文件失败：%w", err)
+				restoreRO()
+				return "", wrapCommitLockedOrFail(root, "备份原目标文件失败", relFinal, err)
 			}
 		}
 	case !errors.Is(err, os.ErrNotExist):
@@ -1300,7 +1658,7 @@ func replaceReceivedFileInRootOpt(root *os.Root, relPart, relFinal string, prese
 	}
 
 	if err := root.Rename(relPart, relFinal); err != nil {
-		commitErr := fmt.Errorf("提交目标文件失败：%w", err)
+		commitErr := wrapCommitLockedOrFail(root, "提交目标文件失败", relFinal, err)
 		if relBackup != "" && !keptInitialBak {
 			if _, err := root.Lstat(relFinal); !errors.Is(err, os.ErrNotExist) {
 				return "", errors.Join(commitErr, fmt.Errorf("无法安全恢复原目标，原文件仍在 %s", relBackup))
@@ -1309,6 +1667,7 @@ func replaceReceivedFileInRootOpt(root *os.Root, relPart, relFinal string, prese
 				return "", errors.Join(commitErr, fmt.Errorf("恢复原目标文件失败，备份文件位于 %s：%w", relBackup, err))
 			}
 		}
+		restoreRO()
 		return "", commitErr
 	}
 	return relBackup, nil
@@ -1346,9 +1705,14 @@ func (j *activeReceiveJob) saveMetaLocked() error {
 		err = e
 	}
 	if err != nil {
+		_ = j.root.Remove(tmp)
 		return err
 	}
-	return j.root.Rename(tmp, j.relMeta)
+	if err = j.root.Rename(tmp, j.relMeta); err != nil {
+		_ = j.root.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (j *activeReceiveJob) removeGuardedPart() {

@@ -46,6 +46,7 @@ func dialRendezvousRelay(ctx context.Context, baseURL string, key InviteKey, rol
 	if err != nil {
 		return nil, err
 	}
+	conn.SetIdleReadTimeout(90 * time.Second)
 
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
@@ -73,5 +74,6 @@ func dialRendezvousRelay(ctx context.Context, baseURL string, key InviteKey, rol
 		_ = conn.Close()
 		return nil, ctx.Err()
 	}
+	conn.SetIdleReadTimeout(0)
 	return conn, nil
 }

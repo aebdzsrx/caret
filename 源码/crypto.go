@@ -255,6 +255,13 @@ func EstablishSecureFrameConn(raw io.ReadWriteCloser, key InviteKey, isInitiator
 // 1. 未持有效密钥的端口扫描器连入被控端时，被控端不回发任何字节直接静默断开；
 // 2. 会话流密钥由每次握手临时生成的 X25519 ECDH 共享密钥与双方 Nonce 共同派生，提供严格前向保密（PFS）。
 func EstablishSecureFrameConnContext(ctx context.Context, raw io.ReadWriteCloser, key InviteKey, isInitiator bool) (*SecureFrameConn, error) {
+	return establishSecureFrameConnWithReplayCheck(ctx, raw, key, isInitiator, nil)
+}
+
+func establishSecureFrameConnWithReplayCheck(ctx context.Context, raw io.ReadWriteCloser, key InviteKey, isInitiator bool, checkClientNonce func([16]byte) bool) (*SecureFrameConn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		_ = raw.Close()
 		return nil, err
@@ -336,6 +343,14 @@ func EstablishSecureFrameConnContext(ctx context.Context, raw io.ReadWriteCloser
 		if !hmac.Equal(helloA[48:80], expectTagA) {
 			_ = raw.Close()
 			return nil, errors.New("密钥不匹配或对端身份校验未通过")
+		}
+		if checkClientNonce != nil {
+			var clientNonce [helloNonceLen]byte
+			copy(clientNonce[:], nonceA)
+			if !checkClientNonce(clientNonce) {
+				_ = raw.Close()
+				return nil, errors.New("加密握手防重放校验未通过")
+			}
 		}
 
 		pubB = localPubBytes

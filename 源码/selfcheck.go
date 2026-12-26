@@ -83,6 +83,7 @@ func ExecuteSelfCheck(parent context.Context, paths RuntimePaths) error {
 	if err != nil {
 		return err
 	}
+	defer ln.Close()
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	ctrl := NewEndpointController(ctx, audit, func(cCtx context.Context, mode, transport string) (*FSBox, bool, error) {
@@ -145,12 +146,18 @@ func ExecuteSelfCheck(parent context.Context, paths RuntimePaths) error {
 	}
 	defer ai.Close()
 
-	reqBody, _ := json.Marshal(map[string]any{"path": "hello.txt", "text": "你好，1.0.0 自检内容"})
+	loopbackClient := newLocalLoopbackHTTPClient(5 * time.Second)
+	defer loopbackClient.CloseIdleConnections()
+
+	reqBody, _ := json.Marshal(map[string]any{"path": "hello.txt", "text": "你好，1.1.0 自检内容"})
 	httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+ai.Addr+"/v1/files/write", bytes.NewReader(reqBody))
 	httpReq.Header.Set("Authorization", "Bearer "+ai.Token)
 	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(httpReq)
+	resp, err := loopbackClient.Do(httpReq)
 	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
 		return errors.New("自检 AI 写入接口失败")
 	}
 	_ = resp.Body.Close()
@@ -158,8 +165,11 @@ func ExecuteSelfCheck(parent context.Context, paths RuntimePaths) error {
 	mcpInitBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`)
 	mcpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ai.MCPURL(), bytes.NewReader(mcpInitBody))
 	mcpReq.Header.Set("Content-Type", "application/json")
-	mcpResp, err := http.DefaultClient.Do(mcpReq)
+	mcpResp, err := loopbackClient.Do(mcpReq)
 	if err != nil || mcpResp.StatusCode != http.StatusOK {
+		if mcpResp != nil {
+			_ = mcpResp.Body.Close()
+		}
 		return errors.New("自检原生 MCP 初始化握手失败")
 	}
 	_ = mcpResp.Body.Close()

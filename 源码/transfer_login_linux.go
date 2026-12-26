@@ -83,7 +83,7 @@ func writeLeaseLogin(mode, path, id, work string) error {
 		}
 		// 固定参数，不使用 shell，不传任务密钥；用户管理器重启才运行，不改开机或驻留策略。
 		quote := func(v string) string { return strconv.Quote(strings.ReplaceAll(v, "%", "%%")) }
-		data := "[Unit]\nDescription=Remote Assist - single file transfer (3h)\n[Service]\nType=simple\nRuntimeMaxSec=3h\nRestart=no\nExecStart=" + quote(":"+exe) + " --workdir " + quote(work) + " --resume-transfer=" + id + "\n"
+		data := "[Unit]\nDescription=Remote Assist - resilient transfer lease (3h)\n[Service]\nType=simple\nRuntimeMaxSec=3h\nRestart=no\nExecStart=:" + quote(exe) + " --workdir " + quote(work) + " --resume-transfer=" + id + "\n"
 		if err = createLeaseEntry(unit, data); err != nil {
 			return err
 		}
@@ -94,7 +94,7 @@ func writeLeaseLogin(mode, path, id, work string) error {
 		return nil
 	}
 	quote := strings.NewReplacer("\\", "\\\\\\\\", "\"", "\\\\\"", "$", "\\\\$", "%", "%%", string(rune(96)), "\\\\"+string(rune(96)))
-	data := "[Desktop Entry]\nType=Application\nName=终端远程协助 · 三小时单文件续传\nTerminal=true\nExec=\"" + quote.Replace(exe) + "\" --workdir \"" + quote.Replace(work) + "\" --resume-transfer=" + id + "\n"
+	data := "[Desktop Entry]\nType=Application\nName=终端远程协助 · 三小时续传\nTerminal=true\nExec=\"" + quote.Replace(exe) + "\" --workdir \"" + quote.Replace(work) + "\" --resume-transfer=" + id + "\n"
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}

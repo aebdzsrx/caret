@@ -29,10 +29,16 @@ type arqSynOffer struct {
 	Peer     PeerBeacon `json:"peer"`
 }
 
+const maxSeenHelloNonces = 2048
+
 func establishSecureFrameConn(ctx context.Context, raw io.ReadWriteCloser, key InviteKey, isInitiator bool) (*SecureFrameConn, error) {
+	return establishSecureFrameConnChecked(ctx, raw, key, isInitiator, nil)
+}
+
+func establishSecureFrameConnChecked(ctx context.Context, raw io.ReadWriteCloser, key InviteKey, isInitiator bool, checkClientNonce func([16]byte) bool) (*SecureFrameConn, error) {
 	handshakeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	return EstablishSecureFrameConnContext(handshakeCtx, raw, key, isInitiator)
+	return establishSecureFrameConnWithReplayCheck(handshakeCtx, raw, key, isInitiator, checkClientNonce)
 }
 
 // HostEndpoint 负责在被连接侧（B 端或大文件接收端）同时挂载四级接入层，并支持断线后自动重连恢复。
@@ -50,6 +56,8 @@ type HostEndpoint struct {
 	mu          sync.RWMutex
 	tunnelURL   string
 	tunnelState string
+	nonceMu     sync.Mutex
+	seenHelloA  map[[16]byte]struct{}
 	incomingCh  chan acceptedStream
 	dialedPeer  sync.Map
 }
@@ -85,6 +93,7 @@ func StartHostEndpoint(parent context.Context, key InviteKey, toolsDir string, o
 		tcpPort:     port,
 		primaryIP:   primaryIP,
 		tunnelState: TunnelStateNone,
+		seenHelloA:  make(map[[16]byte]struct{}),
 		incomingCh:  make(chan acceptedStream, 16),
 		onNote:      onNote,
 	}
@@ -399,8 +408,24 @@ func (h *HostEndpoint) tryReverseDialPeer(peer PeerBeacon) {
 	h.completeHandshake(conn, TransportDirect, fmt.Sprintf("反向穿透直连 (%s)", addr))
 }
 
+func (h *HostEndpoint) checkHelloNonce(nonce [16]byte) bool {
+	h.nonceMu.Lock()
+	defer h.nonceMu.Unlock()
+	if h.seenHelloA == nil {
+		h.seenHelloA = make(map[[16]byte]struct{})
+	}
+	if _, dup := h.seenHelloA[nonce]; dup {
+		return false
+	}
+	if len(h.seenHelloA) >= maxSeenHelloNonces {
+		h.seenHelloA = make(map[[16]byte]struct{})
+	}
+	h.seenHelloA[nonce] = struct{}{}
+	return true
+}
+
 func (h *HostEndpoint) completeHandshake(raw io.ReadWriteCloser, kind TransportKind, desc string) {
-	sec, err := establishSecureFrameConn(h.ctx, raw, h.key, false)
+	sec, err := establishSecureFrameConnChecked(h.ctx, raw, h.key, false, h.checkHelloNonce)
 	if err != nil {
 		_ = raw.Close()
 		return
@@ -444,9 +469,12 @@ func (h *HostEndpoint) acceptRelayLoop() {
 			}
 			continue
 		}
-		sec, err := establishSecureFrameConn(h.ctx, raw, h.key, false)
+		sec, err := establishSecureFrameConnChecked(h.ctx, raw, h.key, false, h.checkHelloNonce)
 		if err != nil {
 			_ = raw.Close()
+			if !waitForMQTTReconnect(h.ctx, 2*time.Second) {
+				return
+			}
 			continue
 		}
 		relayDone := make(chan struct{})
@@ -552,8 +580,13 @@ func ConnectByKey(parent context.Context, key InviteKey, onProgress func(string)
 	}
 	winCh := make(chan candidateWin, 12)
 	var candidateWG sync.WaitGroup
+	var candMu sync.Mutex
+	candClosed := false
 	defer func() {
 		cancelAttempts()
+		candMu.Lock()
+		candClosed = true
+		candMu.Unlock()
 		go func() {
 			candidateWG.Wait()
 			for {
@@ -600,7 +633,14 @@ func ConnectByKey(parent context.Context, key InviteKey, onProgress func(string)
 				if err != nil {
 					return
 				}
+				candMu.Lock()
+				if candClosed {
+					candMu.Unlock()
+					_ = c.Close()
+					return
+				}
 				candidateWG.Add(1)
+				candMu.Unlock()
 				go func(conn net.Conn) {
 					defer candidateWG.Done()
 					_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))

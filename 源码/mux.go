@@ -306,8 +306,6 @@ func (c *SecureFrameConn) sendLoop() {
 		if ctrlBytes >= ctrlBurstMaxBytes || ctrlFrames >= ctrlBurstMaxFrames {
 			select {
 			case req = <-c.bulkQueue:
-				ctrlBytes = 0
-				ctrlFrames = 0
 			default:
 				ctrlBytes = 0
 				ctrlFrames = 0
@@ -332,8 +330,6 @@ func (c *SecureFrameConn) sendLoop() {
 			case req = <-c.ctrlQueue:
 				fromCtrl = true
 			case req = <-c.bulkQueue:
-				ctrlBytes = 0
-				ctrlFrames = 0
 			}
 		}
 
@@ -357,6 +353,10 @@ func (c *SecureFrameConn) sendLoop() {
 		if fromCtrl {
 			ctrlFrames++
 			ctrlBytes += 9 + len(req.payload)
+		} else {
+			// 仅在确认从 bulkQueue 取出的帧真正交给底层发送时才清零高优突发配额，被取消撤回的帧不清零。
+			ctrlBytes = 0
+			ctrlFrames = 0
 		}
 
 		err := c.sealAndWriteWire(req.frameType, req.reqID, req.payload)
@@ -1017,14 +1017,14 @@ func (s *MuxSession) readLoop() {
 				continue
 			}
 			if s.chunkRecv == nil {
-				rawAck, _ := json.Marshal(ChunkAck{OK: false, Error: "当前节点未启用分块接收器"})
+				rawAck, _ := json.Marshal(ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "当前节点未启用分块接收器"})
 				s.conn.enqueueControlAsync(frameChunkAck, reqID, rawAck)
 				continue
 			}
 			select {
 			case s.chunkJobs <- chunkJob{id: reqID, frame: cf}:
 			default:
-				rawAck, _ := json.Marshal(ChunkAck{OK: false, Error: "接收端繁忙，请稍后重试该分块"})
+				rawAck, _ := json.Marshal(ChunkAck{TransferID: cf.TransferID, Index: cf.Index, OK: false, Error: "接收端繁忙，请稍后重试该分块"})
 				s.conn.enqueueControlAsync(frameChunkAck, reqID, rawAck)
 			}
 		case frameChunkAck:
@@ -1047,6 +1047,7 @@ func (s *MuxSession) readLoop() {
 			case s.pullJobs <- pf:
 			case <-s.closedCh:
 				return
+			default:
 			}
 		}
 	}
